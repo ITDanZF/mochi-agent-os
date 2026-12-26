@@ -1,5 +1,9 @@
 # Mochi Agent OS
 
+<p align="center">
+  <strong>English</strong> | <a href="README_ZH.md">简体中文</a>
+</p>
+
 > **Pure-Rust Personal Agent OS & Isolated Linux WeChat Sandbox** — 100% physical zero-interference, zero Python runtime, compile-time CaMeL security isolation, lock-free multi-model hot-switching, cross-family hybrid routing, and native multimodal sticker/image vision.
 
 [![CI](https://img.shields.io/badge/Rust-1.80+-orange.svg)](https://www.rust-lang.org/)
