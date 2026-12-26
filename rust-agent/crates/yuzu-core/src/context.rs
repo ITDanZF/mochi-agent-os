@@ -146,6 +146,14 @@ impl ContextCompiler {
             system_prompt.push_str(mem.skill_catalog_frontmatter.trim());
             system_prompt.push('\n');
         }
+        if zone == TrustZoneKind::UntrustedZone && chat_type == "group" {
+            system_prompt.push_str(
+                "\n# 群聊自主插话与防打扰评估准则\n\
+                 人类在群里经常会分段发送消息（如先抛铺垫、再补细节），系统已为你合并近期连发气泡。请像高情商真人群友一样判断：\n\
+                 1) 如果群友在日常吐槽、分享经历、抛梗、斗图或明确点名喊你，就自然跟着吐槽/幽默评价 1-2 条短气泡；\n\
+                 2) 如果只是毫无上下文的单字水词（如「嗯」「哦」「1」「好」）、对方明显在私下对账/聊不适合第三方插嘴的私事、或者刚说了半句明显还没说完且不宜现在打断，你可以返回 `{\"bubbles\":[],\"skip\":true,\"skip_reason\":\"简短原因\"}` 优雅潜水不插话，切忌像话痨机器人一样每句必回。\n",
+            );
+        }
         if !mem.extra_prompt.trim().is_empty() {
             system_prompt.push_str("\n# 补充指令\n");
             system_prompt.push_str(mem.extra_prompt.trim());

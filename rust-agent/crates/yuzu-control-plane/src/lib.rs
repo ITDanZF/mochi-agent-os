@@ -911,6 +911,27 @@ async fn api_sandbox_chat(
         }
     }
 
+    if plan.skip {
+        return Json(json!({
+            "ok": true,
+            "skipped": true,
+            "skip_reason": plan.skip_reason,
+            "trust_zone": zone,
+            "tier": plan.tier,
+            "effort": plan.effort,
+            "skill_used": plan.skill_used,
+            "engine": plan.engine,
+            "bubbles": [],
+            "quality_warnings": [],
+            "mentions": [],
+            "meme_text": "",
+            "meme_path": null,
+            "latency_ms": plan.latency_ms,
+            "escalated": escalated,
+            "runtime_epoch": snap.epoch,
+        }));
+    }
+
     let checked = match st.persona.inspect_outbound_bubbles(
         &plan.bubbles,
         "wechat-auto",

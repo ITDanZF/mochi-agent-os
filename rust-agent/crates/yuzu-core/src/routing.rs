@@ -115,6 +115,10 @@ pub struct ReplyPlan {
     pub meme_expr: String,
     #[serde(default)]
     pub cross_actions: Vec<CrossSessionAction>,
+    #[serde(default)]
+    pub skip: bool,
+    #[serde(default)]
+    pub skip_reason: String,
     pub tier: String,
     pub effort: String,
     pub engine: String,
@@ -236,6 +240,10 @@ struct RawLlmJson {
     #[serde(default)]
     cross_actions: Vec<CrossSessionAction>,
     #[serde(default)]
+    skip: bool,
+    #[serde(default)]
+    skip_reason: String,
+    #[serde(default)]
     escalate: bool,
 }
 
@@ -249,6 +257,29 @@ pub fn parse_llm_reply_json(
 ) -> anyhow::Result<ReplyPlan> {
     let cleaned = extract_json_block(raw);
     if let Ok(parsed) = serde_json::from_str::<RawLlmJson>(&cleaned) {
+        if parsed.skip {
+            return Ok(ReplyPlan {
+                bubbles: Vec::new(),
+                mentions: Vec::new(),
+                meme_text: String::new(),
+                meme_expr: "happy".into(),
+                cross_actions: Vec::new(),
+                skip: true,
+                skip_reason: if parsed.skip_reason.trim().is_empty() {
+                    "模型评估当前无需插话，保持静默旁听".into()
+                } else {
+                    parsed.skip_reason.trim().to_string()
+                },
+                tier: tier.as_str().into(),
+                effort: tier.effort_str().into(),
+                engine,
+                skill_used,
+                escalate: false,
+                sensitive: false,
+                sensitive_reason: None,
+                latency_ms,
+            });
+        }
         let mut bubbles: Vec<String> = parsed
             .bubbles
             .into_iter()
@@ -314,6 +345,8 @@ pub fn parse_llm_reply_json(
                 },
                 meme_expr: expr,
                 cross_actions,
+                skip: false,
+                skip_reason: String::new(),
                 tier: tier.as_str().into(),
                 effort: tier.effort_str().into(),
                 engine,
@@ -346,6 +379,8 @@ pub fn parse_llm_reply_json(
         meme_text: String::new(),
         meme_expr: "happy".into(),
         cross_actions: Vec::new(),
+        skip: false,
+        skip_reason: String::new(),
         tier: tier.as_str().into(),
         effort: tier.effort_str().into(),
         engine,

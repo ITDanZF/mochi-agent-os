@@ -32,11 +32,144 @@ use yuzu_skills::SkillRegistry;
 struct LaneEvent {
     trace_id: String,
     dedup_hash: String,
+    extra_dedup_hashes: Vec<String>,
     channel_id: String,
     target: MonitorTarget,
     text: String,
     image_paths: Vec<String>,
     senders: Vec<String>,
+    explicit_mention: bool,
+}
+
+fn mark_all_seen(memory: &BrainMemoryStore, ev: &LaneEvent) {
+    let _ = memory.mark_seen(&ev.channel_id, &ev.dedup_hash, &ev.target.name);
+    for h in &ev.extra_dedup_hashes {
+        let _ = memory.mark_seen(&ev.channel_id, h, &ev.target.name);
+    }
+}
+
+/// Heuristic: detects when a human message looks like the start or middle of a multi-bubble thought
+/// (short fragment without ending punctuation, or trailing cliffhanger cue like "想整点" / "结果" / "然后").
+fn looks_incomplete_thought(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let char_len = t.chars().count();
+    const CONTINUATION_TAILS: &[&str] = &[
+        "想整点", "结果", "然后", "但是", "不过", "因为", "所以", "就是", "其实", "而且",
+        "准备", "打算", "发现", "好像", "感觉", "顺便", "另外", "还有", "突然",
+        "，", ",", "、", "…", "...", "：", ":",
+    ];
+    if CONTINUATION_TAILS.iter().any(|tail| t.ends_with(tail)) {
+        return true;
+    }
+    let ends_terminal = t.ends_with('。')
+        || t.ends_with('？')
+        || t.ends_with('?')
+        || t.ends_with('！')
+        || t.ends_with('!')
+        || t.ends_with('～')
+        || t.ends_with('~');
+    char_len <= 14 && !ends_terminal
+}
+
+/// Computes adaptive quiet debounce window & hard max wait cap so humans can finish
+/// sending multi-bubble thoughts before the agent replies.
+fn compute_debounce_window(chat_type: &str, latest_text: &str) -> (Duration, Duration) {
+    let incomplete = looks_incomplete_thought(latest_text);
+    if chat_type == "group" {
+        let quiet = if incomplete {
+            Duration::from_secs(9)
+        } else {
+            Duration::from_secs(5)
+        };
+        (quiet, Duration::from_secs(16))
+    } else {
+        let quiet = if incomplete {
+            Duration::from_millis(4500)
+        } else {
+            Duration::from_millis(2500)
+        };
+        (quiet, Duration::from_secs(10))
+    }
+}
+
+/// Triple Anti-Loop Circuit Breaker:
+/// 1) Self-echo filter (drops inbound OCR echoes of our own recent outbound bubbles)
+/// 2) Group 5-minute unprompted reply cap (prevents bot-vs-bot or chatterbox loops)
+/// 3) Cooldown enforcement (still lets explicit @mentions summon the agent promptly)
+#[derive(Default)]
+struct AntiLoopGuard {
+    recent_outbound: HashMap<String, Vec<(Instant, String)>>,
+    group_unprompted_ts: HashMap<String, Vec<Instant>>,
+}
+
+impl AntiLoopGuard {
+    const SELF_ECHO_TTL: Duration = Duration::from_secs(300);
+    const GROUP_WINDOW: Duration = Duration::from_secs(300);
+    const MAX_UNPROMPTED_GROUP_REPLIES_5M: usize = 4;
+
+    fn normalize_echo(s: &str) -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '，' | '。' | ',' | '.' | '！' | '!' | '？' | '?' | '～' | '~'))
+            .collect()
+    }
+
+    fn record_outbound(&mut self, key: &str, bubbles: &[String], count_as_unprompted_group: bool) {
+        let now = Instant::now();
+        let entry = self.recent_outbound.entry(key.to_string()).or_default();
+        entry.retain(|(t, _)| now.duration_since(*t) <= Self::SELF_ECHO_TTL);
+        for b in bubbles {
+            for line in b.lines() {
+                let norm = Self::normalize_echo(line);
+                if norm.chars().count() >= 5 {
+                    entry.push((now, norm));
+                }
+            }
+        }
+        if entry.len() > 24 {
+            let drain = entry.len() - 24;
+            entry.drain(0..drain);
+        }
+        if count_as_unprompted_group {
+            let ts = self.group_unprompted_ts.entry(key.to_string()).or_default();
+            ts.retain(|t| now.duration_since(*t) <= Self::GROUP_WINDOW);
+            ts.push(now);
+        }
+    }
+
+    fn is_recent_self_echo(&mut self, key: &str, incoming: &str) -> bool {
+        let norm_in = Self::normalize_echo(incoming);
+        if norm_in.chars().count() < 6 {
+            return false;
+        }
+        let now = Instant::now();
+        let Some(list) = self.recent_outbound.get_mut(key) else {
+            return false;
+        };
+        list.retain(|(t, _)| now.duration_since(*t) <= Self::SELF_ECHO_TTL);
+        list.iter().any(|(_, sent)| {
+            *sent == norm_in
+                || (norm_in.chars().count() >= 8 && sent.contains(&norm_in))
+                || (sent.chars().count() >= 8 && norm_in.contains(sent.as_str()))
+        })
+    }
+
+    /// Returns `Some(count)` if unprompted group replies exceeded the 5-minute anti-loop cap.
+    fn check_group_budget_exceeded(&mut self, key: &str, explicit_mention: bool) -> Option<usize> {
+        if explicit_mention {
+            return None;
+        }
+        let now = Instant::now();
+        let ts = self.group_unprompted_ts.entry(key.to_string()).or_default();
+        ts.retain(|t| now.duration_since(*t) <= Self::GROUP_WINDOW);
+        if ts.len() >= Self::MAX_UNPROMPTED_GROUP_REPLIES_5M {
+            Some(ts.len())
+        } else {
+            None
+        }
+    }
 }
 
 struct LaneDispatcher {
@@ -45,6 +178,7 @@ struct LaneDispatcher {
     state: Arc<ControlPlaneState>,
     sandbox: Arc<SandboxExecutor>,
     cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
+    anti_loop: Arc<Mutex<AntiLoopGuard>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
     cancel: CancellationToken,
 }
@@ -62,6 +196,7 @@ impl LaneDispatcher {
             state,
             sandbox,
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            anti_loop: Arc::new(Mutex::new(AntiLoopGuard::default())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             cancel,
         }
@@ -89,6 +224,7 @@ impl LaneDispatcher {
                 let state = self.state.clone();
                 let sandbox = self.sandbox.clone();
                 let cooldowns = self.cooldowns.clone();
+                let anti_loop = self.anti_loop.clone();
                 let in_flight = self.in_flight.clone();
                 let cancel = self.cancel.clone();
                 let lane_name = lane_key.clone();
@@ -98,14 +234,104 @@ impl LaneDispatcher {
                         tokio::select! {
                             _ = cancel.cancelled() => break,
                             maybe_ev = rx.recv() => {
-                                let Some(item) = maybe_ev else { break };
-                                let flight_key = format!("{}::{}", item.channel_id, item.dedup_hash);
-                                if let Some(driver) = drivers.get(&item.channel_id) {
-                                    handle_lane_event(&state, driver, &sandbox, &cooldowns, item).await;
-                                } else {
-                                    warn!(channel = %item.channel_id, "no registered driver for lane event");
+                                let Some(first) = maybe_ev else { break };
+                                let mut batch = vec![first];
+
+                                // Adaptive Burst Debounce: wait for humans to finish multi-bubble thoughts
+                                // (bypass for immediate Owner `/slash` commands).
+                                let is_slash_cmd = batch[0].text.trim().starts_with('/');
+                                if !is_slash_cmd {
+                                    let batch_start = Instant::now();
+                                    loop {
+                                        if batch.len() >= 6 {
+                                            break;
+                                        }
+                                        let latest_text = batch.last().map(|e| e.text.as_str()).unwrap_or("");
+                                        let (quiet_dur, max_cap) = compute_debounce_window(&batch[0].target.chat_type, latest_text);
+                                        let elapsed = batch_start.elapsed();
+                                        if elapsed >= max_cap {
+                                            break;
+                                        }
+                                        let wait = quiet_dur.min(max_cap - elapsed);
+                                        tokio::select! {
+                                            _ = cancel.cancelled() => break,
+                                            more = rx.recv() => {
+                                                match more {
+                                                    Some(next_ev) => {
+                                                        batch.push(next_ev);
+                                                    }
+                                                    None => break,
+                                                }
+                                            }
+                                            _ = tokio::time::sleep(wait) => {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if batch.len() > 1 {
+                                        let merged_preview: String = batch
+                                            .iter()
+                                            .map(|e| e.text.trim())
+                                            .filter(|s| !s.is_empty())
+                                            .collect::<Vec<_>>()
+                                            .join(" / ");
+                                        state.memory.add_trace_event(
+                                            &batch[0].channel_id,
+                                            &batch[0].trace_id,
+                                            "info",
+                                            "debounce",
+                                            &batch[0].target.name,
+                                            &format!(
+                                                "已聚合人类分段连发（合并 {} 条消息，缓冲 {:.1}s）：{}",
+                                                batch.len(),
+                                                batch_start.elapsed().as_secs_f32(),
+                                                merged_preview
+                                            ),
+                                            &serde_json::json!({
+                                                "merged_count": batch.len(),
+                                                "wait_ms": batch_start.elapsed().as_millis(),
+                                            })
+                                            .to_string(),
+                                        );
+                                    }
                                 }
-                                in_flight.lock().expect("in_flight lock").remove(&flight_key);
+
+                                // Coalesce batch into one unified LaneEvent and collect all in_flight keys
+                                let mut flight_keys: Vec<String> = Vec::with_capacity(batch.len());
+                                let mut iter = batch.into_iter();
+                                let mut merged = iter.next().unwrap();
+                                flight_keys.push(format!("{}::{}", merged.channel_id, merged.dedup_hash));
+                                for extra in iter {
+                                    flight_keys.push(format!("{}::{}", extra.channel_id, extra.dedup_hash));
+                                    merged.extra_dedup_hashes.push(extra.dedup_hash);
+                                    if !extra.text.trim().is_empty() {
+                                        if !merged.text.trim().is_empty() {
+                                            merged.text.push('\n');
+                                        }
+                                        merged.text.push_str(extra.text.trim());
+                                    }
+                                    for img in extra.image_paths {
+                                        if !merged.image_paths.contains(&img) {
+                                            merged.image_paths.push(img);
+                                        }
+                                    }
+                                    for s in extra.senders {
+                                        if !merged.senders.contains(&s) {
+                                            merged.senders.push(s);
+                                        }
+                                    }
+                                    merged.explicit_mention |= extra.explicit_mention;
+                                }
+
+                                if let Some(driver) = drivers.get(&merged.channel_id) {
+                                    handle_lane_event(&state, driver, &sandbox, &cooldowns, &anti_loop, merged).await;
+                                } else {
+                                    warn!(channel = %merged.channel_id, "no registered driver for lane event");
+                                }
+                                let mut fl = in_flight.lock().expect("in_flight lock");
+                                for fk in flight_keys {
+                                    fl.remove(&fk);
+                                }
                             }
                         }
                     }
@@ -163,11 +389,29 @@ async fn handle_lane_event(
     driver: &Arc<dyn ChannelDriver>,
     sandbox: &Arc<SandboxExecutor>,
     cooldowns: &Arc<Mutex<HashMap<String, Instant>>>,
+    anti_loop: &Arc<Mutex<AntiLoopGuard>>,
     ev: LaneEvent,
 ) {
     let cfg = state.config_store.get();
     let trace_id = ev.trace_id.clone();
     let zone = classify_trust_zone(&ev.target.name, &ev.target.chat_type, &cfg.owner_channels);
+    let cd_key = format!("{}::{}", ev.channel_id, ev.target.name);
+
+    // Anti-Loop Guard #1: drop self-echoes of our own recent outbound bubbles
+    if anti_loop.lock().expect("anti_loop lock").is_recent_self_echo(&cd_key, &ev.text) {
+        info!(channel = %ev.channel_id, target = %ev.target.name, "anti-loop dropped self-echo");
+        mark_all_seen(&state.memory, &ev);
+        state.memory.add_trace_event(
+            &ev.channel_id,
+            &trace_id,
+            "info",
+            "route",
+            &ev.target.name,
+            "防死循环拦截：检测到自身近期回复回声，已静默忽略",
+            &serde_json::json!({"loop_blocked": true, "reason": "self_echo"}).to_string(),
+        );
+        return;
+    }
 
     let _ = state
         .memory
@@ -189,6 +433,7 @@ async fn handle_lane_event(
             "reply_mode": ev.target.reply_mode,
             "global_mode": cfg.global_mode,
             "trigger_mode": ev.target.trigger_mode,
+            "explicit_mention": ev.explicit_mention,
         })
         .to_string(),
     );
@@ -196,13 +441,37 @@ async fn handle_lane_event(
     match zone {
         TrustZoneKind::OwnerZone => {
             let ctx = TrustContext::<OwnerZone>::owner(&trace_id, &ev.channel_id, &ev.target.name, "owner");
-            handle_owner_zone_turn(&ctx, state, driver, sandbox, ev).await;
+            handle_owner_zone_turn(&ctx, state, driver, sandbox, anti_loop, ev).await;
         }
         TrustZoneKind::UntrustedZone => {
-            // Enforce per-target cooldown in UntrustedZone to protect account safety
-            let cd_key = format!("{}::{}", ev.channel_id, ev.target.name);
-            if ev.target.cooldown_seconds > 0 {
-                let mut map = cooldowns.lock().expect("cooldown lock");
+            // Anti-Loop Guard #2: 5-minute unprompted group reply cap (prevents bot-vs-bot loops)
+            if ev.target.chat_type == "group" {
+                if let Some(count) = anti_loop
+                    .lock()
+                    .expect("anti_loop lock")
+                    .check_group_budget_exceeded(&cd_key, ev.explicit_mention)
+                {
+                    warn!(target = %ev.target.name, count = count, "group anti-loop budget exceeded");
+                    state.memory.add_trace_event(
+                        &ev.channel_id,
+                        &trace_id,
+                        "info",
+                        "route",
+                        &ev.target.name,
+                        &format!(
+                            "触发群聊防刷屏/防死循环熔断（近 5 分钟已主动插话 {} 次，未明确 @我 时静默旁听）",
+                            count
+                        ),
+                        &serde_json::json!({"loop_blocked": true, "count_5m": count}).to_string(),
+                    );
+                    mark_all_seen(&state.memory, &ev);
+                    return;
+                }
+            }
+
+            // Anti-Loop Guard #3: per-target cooldown (explicit @mention may bypass cooldown)
+            if ev.target.cooldown_seconds > 0 && !ev.explicit_mention {
+                let map = cooldowns.lock().expect("cooldown lock");
                 if let Some(prev) = map.get(&cd_key) {
                     let elapsed = prev.elapsed().as_secs();
                     if elapsed < ev.target.cooldown_seconds {
@@ -215,20 +484,19 @@ async fn handle_lane_event(
                         state.memory.add_trace_event(
                             &ev.channel_id,
                             &trace_id,
-                            "warn",
+                            "info",
                             "route",
                             &ev.target.name,
                             &format!(
-                                "触发冷却跳过（距上次 {}s < 冷却阈值 {}s）",
+                                "触发冷却静默跳过（距上次 {}s < 冷却阈值 {}s）",
                                 elapsed, ev.target.cooldown_seconds
                             ),
-                            &serde_json::json!({"elapsed_s": elapsed, "cooldown_s": ev.target.cooldown_seconds}).to_string(),
+                            &serde_json::json!({"skipped": true, "elapsed_s": elapsed, "cooldown_s": ev.target.cooldown_seconds}).to_string(),
                         );
-                        let _ = state.memory.mark_seen(&ev.channel_id, &ev.dedup_hash, &ev.target.name);
+                        mark_all_seen(&state.memory, &ev);
                         return;
                     }
                 }
-                map.insert(cd_key, Instant::now());
             }
 
             // Compile-time CaMeL isolation: `sandbox` is NOT passed into the untrusted handler!
@@ -238,7 +506,7 @@ async fn handle_lane_event(
                 &ev.target.name,
                 "peer",
             );
-            handle_untrusted_zone_turn(&ctx, state, driver, ev).await;
+            handle_untrusted_zone_turn(&ctx, state, driver, cooldowns, anti_loop, ev).await;
         }
     }
 }
@@ -249,6 +517,7 @@ async fn handle_owner_zone_turn(
     state: &Arc<ControlPlaneState>,
     driver: &Arc<dyn ChannelDriver>,
     sandbox: &Arc<SandboxExecutor>,
+    anti_loop: &Arc<Mutex<AntiLoopGuard>>,
     ev: LaneEvent,
 ) {
     let trimmed = ev.text.trim();
@@ -514,7 +783,7 @@ async fn handle_owner_zone_turn(
     }
 
     // All conversational turns MUST be generated live according to the active Skill & Neon difficulty
-    run_live_skill_reply(TrustZoneKind::OwnerZone, state, driver, ev, true).await;
+    run_live_skill_reply(TrustZoneKind::OwnerZone, state, driver, None, anti_loop, ev, true).await;
 }
 
 /// Zone 1 (Quarantined Whitelisted Group/Friend Domain):
@@ -523,6 +792,8 @@ async fn handle_untrusted_zone_turn(
     _ctx: &TrustContext<UntrustedZone>,
     state: &Arc<ControlPlaneState>,
     driver: &Arc<dyn ChannelDriver>,
+    cooldowns: &Arc<Mutex<HashMap<String, Instant>>>,
+    anti_loop: &Arc<Mutex<AntiLoopGuard>>,
     ev: LaneEvent,
 ) {
     if let Some(reason) = detect_sensitive_intent(&ev.text) {
@@ -536,12 +807,21 @@ async fn handle_untrusted_zone_turn(
             &serde_json::json!({"text": ev.text}).to_string(),
         );
         warn!(target = %ev.target.name, reason = %reason, "L3 sensitive guard blocked reply");
-        let _ = state.memory.mark_seen(&ev.channel_id, &ev.dedup_hash, &ev.target.name);
+        mark_all_seen(&state.memory, &ev);
         return;
     }
     let cfg = state.config_store.get();
     let allow_send = ev.target.reply_mode == "auto" && cfg.global_mode == "auto";
-    run_live_skill_reply(TrustZoneKind::UntrustedZone, state, driver, ev, allow_send).await;
+    run_live_skill_reply(
+        TrustZoneKind::UntrustedZone,
+        state,
+        driver,
+        Some(cooldowns),
+        anti_loop,
+        ev,
+        allow_send,
+    )
+    .await;
 }
 
 /// Builds a 3rd-person global panoramic view strictly for `OwnerZone` turns.
@@ -606,6 +886,8 @@ async fn run_live_skill_reply(
     zone: TrustZoneKind,
     state: &Arc<ControlPlaneState>,
     driver: &Arc<dyn ChannelDriver>,
+    cooldowns: Option<&Arc<Mutex<HashMap<String, Instant>>>>,
+    anti_loop: &Arc<Mutex<AntiLoopGuard>>,
     ev: LaneEvent,
     allow_send: bool,
 ) {
@@ -895,6 +1177,27 @@ async fn run_live_skill_reply(
         }
     }
 
+    // 4c. Smart Group Chime-In Skip: allow model to stay gracefully silent on filler or mid-thought banter
+    if plan.skip {
+        mark_all_seen(&state.memory, &ev);
+        info!(target = %ev.target.name, reason = %plan.skip_reason, "model chose graceful silent skip");
+        state.memory.add_trace_event(
+            &ev.channel_id,
+            tid,
+            "info",
+            "gate",
+            &ev.target.name,
+            &format!("智能评估选择静默潜水（不打断/不刷屏）：{}", plan.skip_reason),
+            &serde_json::json!({
+                "skipped": true,
+                "reason": plan.skip_reason,
+                "engine": plan.engine,
+            })
+            .to_string(),
+        );
+        return;
+    }
+
     // 5. Post-generation Persona & Leak Quality Gate
     let checked = match state.persona.inspect_outbound_bubbles(
         &plan.bubbles,
@@ -956,11 +1259,8 @@ async fn run_live_skill_reply(
                     if let Some(ex) = c.targets.iter_mut().find(|t| t.name == target_name) {
                         ex.enabled = true;
                         ex.reply_mode = "auto".into();
-                        if ex.chat_type == "group" {
-                            ex.trigger_mode = "keyword".into();
-                            if ex.triggers.is_empty() {
-                                ex.triggers = triggers;
-                            }
+                        if ex.chat_type == "group" && ex.triggers.is_empty() {
+                            ex.triggers = triggers;
                         }
                     } else {
                         c.targets.push(MonitorTarget {
@@ -1068,6 +1368,12 @@ async fn run_live_skill_reply(
             };
             match driver.execute(cross_intent).await {
                 Ok(receipt) => {
+                    let cross_key = format!("{}::{}", ev.channel_id, target_name);
+                    anti_loop.lock().expect("anti_loop lock").record_outbound(
+                        &cross_key,
+                        &checked_cross.sanitized_bubbles,
+                        false,
+                    );
                     let _ = state.memory.record_message(
                         &ev.channel_id,
                         &target_name,
@@ -1158,9 +1464,19 @@ async fn run_live_skill_reply(
         };
         match driver.execute(intent).await {
             Ok(receipt) => {
-                let _ = state
-                    .memory
-                    .mark_seen(&ev.channel_id, &ev.dedup_hash, &ev.target.name);
+                mark_all_seen(&state.memory, &ev);
+                let cd_key = format!("{}::{}", ev.channel_id, ev.target.name);
+                if let Some(cd_map) = cooldowns {
+                    cd_map.lock().expect("cooldown lock").insert(cd_key.clone(), Instant::now());
+                }
+                let count_unprompted = zone == TrustZoneKind::UntrustedZone
+                    && ev.target.chat_type == "group"
+                    && !ev.explicit_mention;
+                anti_loop.lock().expect("anti_loop lock").record_outbound(
+                    &cd_key,
+                    &owner_bubbles,
+                    count_unprompted,
+                );
                 state.memory.add_trace_event(
                     &ev.channel_id,
                     tid,
@@ -1190,9 +1506,7 @@ async fn run_live_skill_reply(
             }
         }
     } else {
-        let _ = state
-            .memory
-            .mark_seen(&ev.channel_id, &ev.dedup_hash, &ev.target.name);
+        mark_all_seen(&state.memory, &ev);
         state.memory.add_trace_event(
             &ev.channel_id,
             tid,
@@ -1344,6 +1658,14 @@ async fn route_canonical_event(
         return;
     }
 
+    let self_at = if !cfg.self_wechat_name.trim().is_empty() {
+        Some(format!("@{}", cfg.self_wechat_name.trim()))
+    } else {
+        None
+    };
+    let explicit_mention = target.triggers.iter().any(|kw| text_clean.contains(kw))
+        || self_at.as_deref().is_some_and(|at| text_clean.contains(at));
+
     let should_trigger = if zone == TrustZoneKind::OwnerZone {
         if !is_self_chat && target.trigger_mode == "all" {
             true
@@ -1353,15 +1675,7 @@ async fn route_canonical_event(
     } else {
         match target.trigger_mode.as_str() {
             "all" => true,
-            _ => {
-                let self_at = if !cfg.self_wechat_name.trim().is_empty() {
-                    Some(format!("@{}", cfg.self_wechat_name.trim()))
-                } else {
-                    None
-                };
-                target.triggers.iter().any(|kw| text_clean.contains(kw))
-                    || self_at.as_deref().is_some_and(|at| text_clean.contains(at))
-            }
+            _ => explicit_mention,
         }
     };
     let short_trace = uuid::Uuid::new_v4().to_string()[..8].to_string();
@@ -1428,6 +1742,7 @@ async fn route_canonical_event(
         .dispatch(LaneEvent {
             trace_id: short_trace,
             dedup_hash: hash,
+            extra_dedup_hashes: Vec::new(),
             channel_id: ev.channel_id.clone(),
             target: target.clone(),
             text: text_clean.to_string(),
@@ -1437,6 +1752,7 @@ async fn route_canonical_event(
             } else {
                 vec![ev.sender_name]
             },
+            explicit_mention,
         })
         .await;
 }
@@ -1599,4 +1915,44 @@ async fn main() -> Result<()> {
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_incomplete_human_multi_bubble_thoughts() {
+        assert!(looks_incomplete_thought("背了一天的书，出来吃顿饭想整点"));
+        assert!(looks_incomplete_thought("被学校做局了"));
+        assert!(looks_incomplete_thought("刚打开冰箱，结果"));
+        assert!(!looks_incomplete_thought("今天天气真不错，开心！"));
+        assert!(!looks_incomplete_thought("结果发现两天前到现在一直没有进货，太离谱了。"));
+
+        let (q_inc, cap) = compute_debounce_window("group", "被学校做局了");
+        assert_eq!(q_inc, Duration::from_secs(9));
+        assert_eq!(cap, Duration::from_secs(16));
+
+        let (q_done, _) = compute_debounce_window("group", "今天终于搞定啦，开心！");
+        assert_eq!(q_done, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn anti_loop_guard_blocks_self_echo_and_caps_unprompted_group_replies() {
+        let mut guard = AntiLoopGuard::default();
+        let key = "wechat::demo_group";
+        let sent = vec!["【Mochi Agent】\n哈哈哈这也太离谱了吧，两天没进货直接空军".to_string()];
+        guard.record_outbound(key, &sent, true);
+
+        assert!(guard.is_recent_self_echo(key, "哈哈哈这也太离谱了吧，两天没进货直接空军"));
+        assert!(!guard.is_recent_self_echo(key, "晚上去哪吃火锅"));
+
+        assert_eq!(guard.check_group_budget_exceeded(key, false), None);
+        guard.record_outbound(key, &sent, true);
+        guard.record_outbound(key, &sent, true);
+        guard.record_outbound(key, &sent, true);
+        // 4 unprompted replies in 5m -> circuit-break unprompted, but still allow explicit @mention
+        assert_eq!(guard.check_group_budget_exceeded(key, false), Some(4));
+        assert_eq!(guard.check_group_budget_exceeded(key, true), None);
+    }
 }

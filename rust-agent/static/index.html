@@ -2042,14 +2042,16 @@
     /* ---------------- Live Pipeline Trace & Logs ---------------- */
     const STAGE_LABELS = {
       detect: '① 检测识别',
+      debounce: '① 分段聚合',
       route: '② 路由判定',
       l3_guard: '② L3 安全拦截',
       skill: '③ 技能与选模',
       llm: '④ 模型生成',
       llm_live: '④ 模型生成',
       llm_parse: '④ 输出解析',
-      gate: '⑤ 人设质检',
+      gate: '⑤ 评估与质检',
       quality_gate: '⑤ 人设质检',
+      cross_send: '⑥ 跨会话调度',
       send: '⑥ 核验发送',
       driver_send: '⑥ 核验发送',
       whitelist: '白名单配置',
@@ -2104,14 +2106,23 @@
           const last = steps[steps.length - 1];
           const hasErr = steps.some(s => s.level === 'error');
           const hasWarn = steps.some(s => s.level === 'warn');
-          const sentOk = steps.some(s => s.category === 'send' && s.level === 'info');
+          const sentOk = steps.some(s => (s.category === 'send' || s.category === 'cross_send') && s.level === 'info');
+          const wasSkipped = steps.some(s => {
+            if (!s.meta_json) return false;
+            try {
+              const m = JSON.parse(s.meta_json);
+              return m.triggered === false || m.skipped === true || m.loop_blocked === true;
+            } catch (_) { return false; }
+          });
           const badgeHtml = hasErr
             ? '<span class="tag" style="background:var(--danger-soft);color:var(--danger);border-color:var(--danger-border);">执行异常</span>'
             : sentOk
               ? '<span class="tag accent">已完成并发送</span>'
-              : hasWarn
-                ? '<span class="tag warn">跳过 / 拦截</span>'
-                : '<span class="tag">处理中...</span>';
+              : wasSkipped
+                ? '<span class="tag" style="background:var(--bg-subtle);color:var(--text-muted);">已跳过 / 潜水</span>'
+                : hasWarn
+                  ? '<span class="tag warn">跳过 / 拦截</span>'
+                  : '<span class="tag">处理中...</span>';
 
           const stepsHtml = steps.map(s => {
             const stage = STAGE_LABELS[s.category] || s.category;
