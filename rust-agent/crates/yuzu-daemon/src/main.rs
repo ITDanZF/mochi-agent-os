@@ -1317,7 +1317,8 @@ async fn route_canonical_event(
     }
 
     let zone = classify_trust_zone(&target.name, &target.chat_type, &cfg.owner_channels);
-    if zone == TrustZoneKind::OwnerZone && is_bot_reply_text(text_clean) {
+    let is_self_chat = is_self_chat_name(&target.name);
+    if is_self_chat && is_bot_reply_text(text_clean) {
         return;
     }
 
@@ -1344,7 +1345,11 @@ async fn route_canonical_event(
     }
 
     let should_trigger = if zone == TrustZoneKind::OwnerZone {
-        is_owner_trigger(text_clean, &target.triggers)
+        if !is_self_chat && target.trigger_mode == "all" {
+            true
+        } else {
+            is_owner_trigger(text_clean, &target.triggers)
+        }
     } else {
         match target.trigger_mode.as_str() {
             "all" => true,
