@@ -15,6 +15,10 @@ pub enum UiJob<S, R> {
         rel_y: i32,
         reply: oneshot::Sender<Result<S>>,
     },
+    InspectTarget {
+        target: String,
+        reply: oneshot::Sender<Result<S>>,
+    },
     AtomicSend {
         target: String,
         bubbles: Vec<String>,
@@ -79,6 +83,15 @@ where
         let (tx, rx) = oneshot::channel();
         self.low_tx
             .send(UiJob::ClickAndScan { rel_x, rel_y, reply: tx })
+            .await
+            .map_err(|_| anyhow!("UiActor 已关闭"))?;
+        rx.await.map_err(|_| anyhow!("UiActor 响应中断"))?
+    }
+
+    pub async fn inspect_target(&self, target: String) -> Result<S> {
+        let (tx, rx) = oneshot::channel();
+        self.high_tx
+            .send(UiJob::InspectTarget { target, reply: tx })
             .await
             .map_err(|_| anyhow!("UiActor 已关闭"))?;
         rx.await.map_err(|_| anyhow!("UiActor 响应中断"))?

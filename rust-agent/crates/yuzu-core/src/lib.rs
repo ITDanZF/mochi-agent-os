@@ -17,7 +17,7 @@ pub use context::{CompiledPrompt, ContextCompiler, MemorySnapshot, OffloadResult
 pub use persona::{PersonaEngine, QualityGateReport};
 pub use routing::{
     append_ai_tag, classify_tier, detect_sensitive_intent, parse_llm_reply_json,
-    CrossSessionAction, IncomingTurn, ReplyPlan, RouteTier,
+    CrossSessionAction, IncomingTurn, OwnerConfigAction, ReplyPlan, RouteTier,
 };
 pub use trust::{
     ActionRisk, OwnerZone, PrivilegedTool, SafeTool, ToolExecutionOutput, TrustContext,

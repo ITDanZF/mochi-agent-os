@@ -82,7 +82,7 @@ pub struct IncomingTurn {
 }
 
 fn default_cross_chat_type() -> String {
-    "group".into()
+    String::new()
 }
 
 fn default_true_bool() -> bool {
@@ -107,6 +107,22 @@ pub struct CrossSessionAction {
     pub ensure_whitelist: bool,
 }
 
+/// OwnerZone-only whitelist/config update action (e.g. switch a friend from group/keyword to user/all).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OwnerConfigAction {
+    pub target: String,
+    #[serde(default)]
+    pub chat_type: Option<String>,
+    #[serde(default)]
+    pub reply_mode: Option<String>,
+    #[serde(default)]
+    pub trigger_mode: Option<String>,
+    #[serde(default)]
+    pub skill_name: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplyPlan {
     pub bubbles: Vec<String>,
@@ -115,6 +131,10 @@ pub struct ReplyPlan {
     pub meme_expr: String,
     #[serde(default)]
     pub cross_actions: Vec<CrossSessionAction>,
+    #[serde(default)]
+    pub inspect_targets: Vec<String>,
+    #[serde(default)]
+    pub config_actions: Vec<OwnerConfigAction>,
     #[serde(default)]
     pub skip: bool,
     #[serde(default)]
@@ -197,9 +217,10 @@ pub fn classify_tier(turn: &IncomingTurn, enable_tiered: bool) -> RouteTier {
         return RouteTier::Medium;
     }
 
-    // Cross-session orchestration directives (e.g. "拉你进群，去自我介绍", "帮我发给XX") need Medium structured planning
+    // Cross-session orchestration, inspection & config directives need Medium structured planning
     const CROSS_SESSION_MARKERS: &[&str] = &[
         "进群", "拉你进", "自我介绍", "去群里", "在群里", "帮我发给", "转告", "群里说", "发到", "切到",
+        "再看一遍", "去看", "滚窗口", "改全回", "改成", "全回", "没回", "不回", "看看", "切过去",
     ];
     if CROSS_SESSION_MARKERS.iter().any(|k| trimmed.contains(k)) {
         return RouteTier::Medium;
@@ -240,6 +261,10 @@ struct RawLlmJson {
     #[serde(default)]
     cross_actions: Vec<CrossSessionAction>,
     #[serde(default)]
+    inspect_targets: Vec<String>,
+    #[serde(default)]
+    config_actions: Vec<OwnerConfigAction>,
+    #[serde(default)]
     skip: bool,
     #[serde(default)]
     skip_reason: String,
@@ -264,6 +289,8 @@ pub fn parse_llm_reply_json(
                 meme_text: String::new(),
                 meme_expr: "happy".into(),
                 cross_actions: Vec::new(),
+                inspect_targets: Vec::new(),
+                config_actions: Vec::new(),
                 skip: true,
                 skip_reason: if parsed.skip_reason.trim().is_empty() {
                     "模型评估当前无需插话，保持静默旁听".into()
@@ -318,10 +345,41 @@ pub fn parse_llm_reply_json(
             .take(2)
             .collect();
 
+        let inspect_targets: Vec<String> = parsed
+            .inspect_targets
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(2)
+            .collect();
+        let config_actions: Vec<OwnerConfigAction> = parsed
+            .config_actions
+            .into_iter()
+            .filter_map(|mut ca| {
+                ca.target = ca.target.trim().to_string();
+                if ca.target.is_empty() {
+                    None
+                } else {
+                    Some(ca)
+                }
+            })
+            .take(3)
+            .collect();
+
         if bubbles.is_empty() && !cross_actions.is_empty() {
             bubbles.push(format!(
                 "收到！我已经切去「{}」帮你发过去啦～",
                 cross_actions[0].target
+            ));
+        } else if bubbles.is_empty() && !inspect_targets.is_empty() {
+            bubbles.push(format!(
+                "收到！这就切去「{}」帮你检查最新消息～",
+                inspect_targets[0]
+            ));
+        } else if bubbles.is_empty() && !config_actions.is_empty() {
+            bubbles.push(format!(
+                "好嘞，已更新「{}」的白名单配置～",
+                config_actions[0].target
             ));
         }
 
@@ -345,6 +403,8 @@ pub fn parse_llm_reply_json(
                 },
                 meme_expr: expr,
                 cross_actions,
+                inspect_targets,
+                config_actions,
                 skip: false,
                 skip_reason: String::new(),
                 tier: tier.as_str().into(),
@@ -379,6 +439,8 @@ pub fn parse_llm_reply_json(
         meme_text: String::new(),
         meme_expr: "happy".into(),
         cross_actions: Vec::new(),
+        inspect_targets: Vec::new(),
+        config_actions: Vec::new(),
         skip: false,
         skip_reason: String::new(),
         tier: tier.as_str().into(),

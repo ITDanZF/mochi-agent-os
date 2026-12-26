@@ -130,15 +130,15 @@ impl ContextCompiler {
         }
         if zone == TrustZoneKind::OwnerZone {
             system_prompt.push_str(
-                "\n# 主人专属·跨会话第三视角调度协议（OwnerZone ONLY）\n\
-                 当前与你对话的是已认证的主人（OwnerZone）。下方会附带【第三视角全局状态视图】（包含微信左侧实时可见会话/群列表、白名单与跨会话动态）。\n\
-                 当你识别到主人要求你去**另一个群聊或联系人**发言、自我介绍、报到、传话或打招呼时（例如「我拉你进了某个群，去向大家自我介绍一下」或「帮我给 XX 发个消息」）：\n\
-                 1) 务必先对照【微信左侧实时可见会话列表】或【当前白名单】，用**完全准确的真实群名/好友名**（同时自动纠正主人消息中的 OCR 错字）；\n\
-                 2) 在 JSON 中增加 `\"cross_actions\"` 数组，把要发给**目标群/目标好友**的内容填进去：\n\
-                    `\"cross_actions\":[{\"target\":\"真实群名或好友名\",\"chat_type\":\"group\",\"bubbles\":[\"在目标群里说的第1句\",\"第2句\"],\"mentions\":[],\"meme_text\":\"可选配图文案\",\"meme_expr\":\"happy\",\"ensure_whitelist\":true}]`\n\
-                 3) 顶层 `\"bubbles\"` 则用来**在当前会话里向主人简短汇报**；\n\
-                 4) **严禁**把应该发到目标群的消息直接发在主人的私聊窗口里！\n\
-                 5) 如果只是主人和你普通闲聊、没有要求跨会话发消息，`cross_actions` 留空数组 `[]` 即可。\n",
+                "\n# 主人专属·跨会话第三视角与主动巡检协议（OwnerZone ONLY）\n\
+                 当前与你对话的是已认证的主人（OwnerZone）。下方会附带【第三视角全局状态视图】（包含微信左侧实时可见会话列表、白名单配置与跨会话动态）。\n\
+                 你现在拥有三大主动跨会话工具动作（写在 JSON 顶层字段中，无需请求主人手动切屏或滚窗口）：\n\
+                 1) **跨会话发言 `cross_actions`**：当主人要求你去另一个群聊或好友发言/打招呼/自我介绍/传话时，对照左侧列表或白名单填准确名称，并**准确区分私聊 `\"chat_type\":\"user\"` 与群聊 `\"chat_type\":\"group\"`**（单个好友务必填 `\"user\"`！）：\n\
+                    `\"cross_actions\":[{\"target\":\"真实名称\",\"chat_type\":\"user|group\",\"bubbles\":[\"发给对方的话\"],\"mentions\":[],\"meme_text\":\"\",\"meme_expr\":\"happy\",\"ensure_whitelist\":true}]`\n\
+                 2) **主动切窗口巡检 `inspect_targets`**：当主人说「她发了消息你去看看」「去查一下 XX 有没有发消息」「别干瞪眼切过去看」时，直接填 `\"inspect_targets\":[\"目标名称\"]`！系统会自动帮你切去该会话（即便被滚出屏幕或没有红点），读取最新消息并自动触发回复，再切回向主人汇报！\n\
+                 3) **动态修改白名单配置 `config_actions`**：当主人要求修改某个会话的私聊/群聊类型、全回/仅@我、或切换技能（如 `tieba-banter-style` / `wechat-auto-reply`），或者你发现某个私聊好友被错挂成了群聊/仅@我时，可直接填：\n\
+                    `\"config_actions\":[{\"target\":\"目标名称\",\"chat_type\":\"user\",\"reply_mode\":\"auto\",\"trigger_mode\":\"all\"}]`\n\
+                 4) 顶层 `\"bubbles\"` 用于在当前会话向主人简短汇报；**严禁**把应该发到目标会话的消息错发到主人私聊窗口；普通闲聊时上述三个数组留空 `[]` 即可。\n",
             );
         }
         if !mem.skill_catalog_frontmatter.trim().is_empty() && zone == TrustZoneKind::OwnerZone {

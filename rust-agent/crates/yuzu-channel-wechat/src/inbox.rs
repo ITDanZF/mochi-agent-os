@@ -72,9 +72,9 @@ pub fn detect_unread_badges(img: &DynamicImage, geom: &UiGeometryConfig) -> Vec<
     let (w, h) = img.dimensions();
     let list_left = geom.nav_rail_width_px.min(w.saturating_sub(1));
     let list_right = geom.sidebar_right_px.min((w as f32 * 0.36) as u32).min(w);
-    // Calibrated on Linux WeChat 4.1 (854x640): search bar ends at y=76, Row 0 starts at y=80, row height=68px
-    let list_top = 80u32.min(h.saturating_sub(1));
-    let row_h = geom.session_row_height_px.max(66);
+    // Calibrated on Linux WeChat 4.1 (856x936): search bar ends at y=80, Row 0 starts at y=81, exact row height=65px
+    let list_top = 81u32.min(h.saturating_sub(1));
+    let row_h = geom.session_row_height_px.clamp(64, 66);
 
     if list_right <= list_left + 80 || h <= list_top + row_h {
         return Vec::new();
@@ -121,36 +121,63 @@ pub fn detect_unread_badges(img: &DynamicImage, geom: &UiGeometryConfig) -> Vec<
     badges
 }
 
-/// Crops the entire visible left-sidebar text column (titles + previews for up to 9 rows)
-/// in a single image so the driver can build a 3rd-person global sidebar snapshot with ONE OCR call.
-/// Returns `(crop, list_top, row_h, click_x, max_rows)`.
-pub fn crop_sidebar_text_strip(
-    img: &DynamicImage,
-    geom: &UiGeometryConfig,
-) -> Option<(DynamicImage, u32, u32, i32, usize)> {
+/// Calibrated per-row sidebar crop geometry for independent per-row OCR (prevents green active row
+/// luminance from washing out dark gray inactive rows and avoids cumulative row-height drift).
+#[derive(Debug, Clone)]
+pub struct SidebarRowCrop {
+    pub row_index: usize,
+    pub click_x: i32,
+    pub click_y: i32,
+    pub title_crop: (u32, u32, u32, u32),
+    pub preview_crop: (u32, u32, u32, u32),
+}
+
+pub fn enumerate_sidebar_rows(img: &DynamicImage, geom: &UiGeometryConfig) -> Vec<SidebarRowCrop> {
     let (w, h) = img.dimensions();
     let list_left = geom.nav_rail_width_px.min(w.saturating_sub(1));
     let list_right = geom.sidebar_right_px.min((w as f32 * 0.36) as u32).min(w);
-    let list_top = 80u32.min(h.saturating_sub(1));
-    let row_h = geom.session_row_height_px.max(68);
-    if list_right <= list_left + 90 || h <= list_top + row_h {
-        return None;
+    // Calibrated pixel-exact on Linux WeChat 4.1: Row 0 spans y=81..145 (exact height 65px)
+    let list_top = 81u32.min(h.saturating_sub(1));
+    let row_h = 65u32;
+    if list_right <= list_left + 100 || h <= list_top + row_h {
+        return Vec::new();
     }
-    let text_x = (list_left + 53).min(list_right.saturating_sub(1));
-    let text_w = list_right.saturating_sub(text_x + 12).max(40);
-    let max_rows = ((h - list_top) / row_h).min(9) as usize;
-    if max_rows == 0 {
-        return None;
-    }
-    let strip_h = (max_rows as u32 * row_h).min(h - list_top);
+    let text_x = (list_left + 54).min(list_right.saturating_sub(1));
+    let title_w = list_right.saturating_sub(text_x + 44).max(40);
+    let preview_w = list_right.saturating_sub(text_x + 28).max(40);
     let click_x = ((list_left + list_right) / 2) as i32;
-    Some((
-        img.crop_imm(text_x, list_top, text_w, strip_h),
-        list_top,
-        row_h,
-        click_x,
-        max_rows,
-    ))
+    let max_rows = ((h - list_top) / row_h).min(8) as usize;
+
+    let mut rows = Vec::with_capacity(max_rows);
+    for r in 0..max_rows {
+        let y0 = list_top + (r as u32) * row_h;
+        let title_y = (y0 + 7).min(h.saturating_sub(1));
+        let title_h = 26u32.min(h.saturating_sub(title_y)).max(12);
+        let prev_y = (y0 + 34).min(h.saturating_sub(1));
+        let prev_h = 24u32.min(h.saturating_sub(prev_y)).max(12);
+        rows.push(SidebarRowCrop {
+            row_index: r,
+            click_x,
+            click_y: (y0 + row_h / 2) as i32,
+            title_crop: (text_x, title_y, title_w, title_h),
+            preview_crop: (text_x, prev_y, preview_w, prev_h),
+        });
+    }
+    rows
+}
+
+/// Returns `true` when a sidebar preview line clearly begins with our own bot header/tag,
+/// so preview-diff auto-switching never chases our own outbound replies.
+pub fn preview_looks_like_self_reply(preview: &str) -> bool {
+    let p = preview.trim();
+    if p.is_empty() {
+        return true;
+    }
+    const SELF_PREFIXES: &[&str] = &[
+        "【Gemini", "【Mochi", "【DeepSeek", "【OpenAI", "【Claude", "【AI",
+        "[Gemini", "[Mochi", "[DeepSeek", "[AI",
+    ];
+    SELF_PREFIXES.iter().any(|pref| p.starts_with(pref))
 }
 
 /// Strips trailing `HH:MM` or `昨天 HH:MM` timestamps that may appear on the right edge of a sidebar row title.

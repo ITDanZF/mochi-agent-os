@@ -80,6 +80,8 @@ pub struct CanonicalEvent {
     pub sender_name: String,
     pub is_self: bool,
     pub blocks: Vec<ContentBlock>,
+    #[serde(default)]
+    pub turn_anchor: String,
     pub occurred_at: String,
 }
 
@@ -161,6 +163,11 @@ pub trait ChannelDriver: Send + Sync {
     fn sync_whitelist(&self, allowed_threads: Vec<String>);
     async fn visible_threads(&self) -> Vec<VisibleThreadSummary> {
         Vec::new()
+    }
+    /// Actively navigates to `target` (clicking sidebar or searching if off-screen), reads its
+    /// current screen, and returns any trailing unreplied incoming messages (even without a red dot).
+    async fn inspect_thread(&self, _target: &str) -> anyhow::Result<Vec<CanonicalEvent>> {
+        Ok(Vec::new())
     }
     async fn poll_events(&self) -> anyhow::Result<Vec<CanonicalEvent>>;
     async fn execute(&self, intent: ActionIntent) -> anyhow::Result<ActionReceipt>;

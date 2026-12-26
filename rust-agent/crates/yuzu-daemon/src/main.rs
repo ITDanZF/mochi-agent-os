@@ -180,6 +180,7 @@ struct LaneDispatcher {
     cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
     anti_loop: Arc<Mutex<AntiLoopGuard>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
+    requeue_tx: mpsc::UnboundedSender<CanonicalEvent>,
     cancel: CancellationToken,
 }
 
@@ -188,6 +189,7 @@ impl LaneDispatcher {
         drivers: Arc<HashMap<String, Arc<dyn ChannelDriver>>>,
         state: Arc<ControlPlaneState>,
         sandbox: Arc<SandboxExecutor>,
+        requeue_tx: mpsc::UnboundedSender<CanonicalEvent>,
         cancel: CancellationToken,
     ) -> Self {
         Self {
@@ -198,6 +200,7 @@ impl LaneDispatcher {
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
             anti_loop: Arc::new(Mutex::new(AntiLoopGuard::default())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
+            requeue_tx,
             cancel,
         }
     }
@@ -226,6 +229,7 @@ impl LaneDispatcher {
                 let cooldowns = self.cooldowns.clone();
                 let anti_loop = self.anti_loop.clone();
                 let in_flight = self.in_flight.clone();
+                let requeue_tx = self.requeue_tx.clone();
                 let cancel = self.cancel.clone();
                 let lane_name = lane_key.clone();
                 tokio::spawn(async move {
@@ -324,7 +328,7 @@ impl LaneDispatcher {
                                 }
 
                                 if let Some(driver) = drivers.get(&merged.channel_id) {
-                                    handle_lane_event(&state, driver, &sandbox, &cooldowns, &anti_loop, merged).await;
+                                    handle_lane_event(&state, driver, &sandbox, &cooldowns, &anti_loop, &requeue_tx, merged).await;
                                 } else {
                                     warn!(channel = %merged.channel_id, "no registered driver for lane event");
                                 }
@@ -390,6 +394,7 @@ async fn handle_lane_event(
     sandbox: &Arc<SandboxExecutor>,
     cooldowns: &Arc<Mutex<HashMap<String, Instant>>>,
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
+    requeue_tx: &mpsc::UnboundedSender<CanonicalEvent>,
     ev: LaneEvent,
 ) {
     let cfg = state.config_store.get();
@@ -441,7 +446,7 @@ async fn handle_lane_event(
     match zone {
         TrustZoneKind::OwnerZone => {
             let ctx = TrustContext::<OwnerZone>::owner(&trace_id, &ev.channel_id, &ev.target.name, "owner");
-            handle_owner_zone_turn(&ctx, state, driver, sandbox, anti_loop, ev).await;
+            handle_owner_zone_turn(&ctx, state, driver, sandbox, anti_loop, requeue_tx, ev).await;
         }
         TrustZoneKind::UntrustedZone => {
             // Anti-Loop Guard #2: 5-minute unprompted group reply cap (prevents bot-vs-bot loops)
@@ -518,6 +523,7 @@ async fn handle_owner_zone_turn(
     driver: &Arc<dyn ChannelDriver>,
     sandbox: &Arc<SandboxExecutor>,
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
+    requeue_tx: &mpsc::UnboundedSender<CanonicalEvent>,
     ev: LaneEvent,
 ) {
     let trimmed = ev.text.trim();
@@ -783,7 +789,17 @@ async fn handle_owner_zone_turn(
     }
 
     // All conversational turns MUST be generated live according to the active Skill & Neon difficulty
-    run_live_skill_reply(TrustZoneKind::OwnerZone, state, driver, None, anti_loop, ev, true).await;
+    run_live_skill_reply(
+        TrustZoneKind::OwnerZone,
+        state,
+        driver,
+        None,
+        anti_loop,
+        Some(requeue_tx),
+        ev,
+        true,
+    )
+    .await;
 }
 
 /// Zone 1 (Quarantined Whitelisted Group/Friend Domain):
@@ -818,6 +834,7 @@ async fn handle_untrusted_zone_turn(
         driver,
         Some(cooldowns),
         anti_loop,
+        None,
         ev,
         allow_send,
     )
@@ -888,6 +905,7 @@ async fn run_live_skill_reply(
     driver: &Arc<dyn ChannelDriver>,
     cooldowns: Option<&Arc<Mutex<HashMap<String, Instant>>>>,
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
+    requeue_tx: Option<&mpsc::UnboundedSender<CanonicalEvent>>,
     ev: LaneEvent,
     allow_send: bool,
 ) {
@@ -1241,6 +1259,93 @@ async fn run_live_skill_reply(
 
     let mut owner_bubbles = checked.sanitized_bubbles.clone();
 
+    // 5a. OwnerZone-ONLY Whitelist Config Actions (`config_actions`)
+    if zone == TrustZoneKind::OwnerZone && allow_send && !plan.config_actions.is_empty() {
+        for ca in &plan.config_actions {
+            let tname = ca.target.trim().to_string();
+            if tname.is_empty() {
+                continue;
+            }
+            let updated = state.config_store.update(|c| {
+                let mut triggers = vec!["@Mochi".to_string(), "Mochi".to_string()];
+                if !c.self_wechat_name.trim().is_empty() {
+                    triggers.insert(0, format!("@{}", c.self_wechat_name.trim()));
+                }
+                if let Some(ex) = c.targets.iter_mut().find(|t| t.name == tname) {
+                    if let Some(ref ct) = ca.chat_type {
+                        if ct == "user" || ct == "group" {
+                            ex.chat_type = ct.clone();
+                        }
+                    }
+                    if let Some(ref rm) = ca.reply_mode {
+                        if rm == "auto" || rm == "draft" {
+                            ex.reply_mode = rm.clone();
+                        }
+                    }
+                    if let Some(ref tm) = ca.trigger_mode {
+                        if tm == "all" || tm == "keyword" {
+                            ex.trigger_mode = tm.clone();
+                        }
+                    }
+                    if let Some(ref sk) = ca.skill_name {
+                        ex.skill_name = sk.trim().to_string();
+                    }
+                    if let Some(en) = ca.enabled {
+                        ex.enabled = en;
+                    }
+                } else {
+                    let is_grp = ca.chat_type.as_deref() == Some("group");
+                    c.targets.push(MonitorTarget {
+                        name: tname.clone(),
+                        channel_id: ev.channel_id.clone(),
+                        chat_type: if is_grp { "group".into() } else { "user".into() },
+                        enabled: ca.enabled.unwrap_or(true),
+                        reply_mode: ca.reply_mode.clone().unwrap_or_else(|| "auto".into()),
+                        trigger_mode: ca
+                            .trigger_mode
+                            .clone()
+                            .unwrap_or_else(|| if is_grp { "keyword".into() } else { "all".into() }),
+                        triggers: if is_grp { triggers } else { Vec::new() },
+                        important_keywords: vec!["@所有人".into(), "重要".into(), "通知".into(), "救命".into()],
+                        cooldown_seconds: if is_grp { 10 } else { 5 },
+                        custom_note: "主人指令配置白名单".into(),
+                        skill_name: ca.skill_name.clone().unwrap_or_default(),
+                        model_policy: "balanced".into(),
+                        ai_tag: c.default_ai_tag.clone(),
+                        multi_bubble: true,
+                        enable_mentions: is_grp,
+                        enable_memes: true,
+                        enable_scroll_catchup: true,
+                        introduced: false,
+                    });
+                }
+            });
+            if let Ok(new_cfg) = updated {
+                let mut allowed: Vec<String> = new_cfg
+                    .targets
+                    .iter()
+                    .filter(|t| t.enabled && t.channel_id == ev.channel_id)
+                    .map(|t| t.name.clone())
+                    .collect();
+                for o in &new_cfg.owner_channels {
+                    if !allowed.iter().any(|x| x == o) {
+                        allowed.push(o.clone());
+                    }
+                }
+                driver.sync_whitelist(allowed);
+                state.memory.add_trace_event(
+                    &ev.channel_id,
+                    tid,
+                    "info",
+                    "whitelist",
+                    &tname,
+                    &format!("主人自然语言指令已更新「{}」配置", tname),
+                    &serde_json::to_string(ca).unwrap_or_else(|_| "{}".into()),
+                );
+            }
+        }
+    }
+
     // 5b. OwnerZone-ONLY Cross-Session Action Dispatch (3rd-person orchestration!)
     if zone == TrustZoneKind::OwnerZone && allow_send && !plan.cross_actions.is_empty() {
         let mut cross_failures: Vec<String> = Vec::new();
@@ -1249,7 +1354,7 @@ async fn run_live_skill_reply(
             if target_name.is_empty() || target_name == ev.target.name {
                 continue;
             }
-            let is_group = act.chat_type != "user";
+            let is_group = infer_cross_is_group(&act.chat_type, &target_name);
             if act.ensure_whitelist {
                 let updated = state.config_store.update(|c| {
                     let mut triggers = vec!["@Mochi".to_string(), "Mochi".to_string()];
@@ -1420,6 +1525,109 @@ async fn run_live_skill_reply(
         }
     }
 
+    // 5c. OwnerZone-ONLY Active Thread Inspection (`inspect_targets`)
+    if zone == TrustZoneKind::OwnerZone && allow_send && !plan.inspect_targets.is_empty() {
+        let mut inspect_notes: Vec<String> = Vec::new();
+        for target_raw in &plan.inspect_targets {
+            let target_name = target_raw.trim().to_string();
+            if target_name.is_empty() || target_name == ev.target.name {
+                continue;
+            }
+            let is_grp = infer_cross_is_group("", &target_name);
+            if let Ok(new_cfg) = state.config_store.update(|c| {
+                if let Some(ex) = c.targets.iter_mut().find(|t| t.name == target_name) {
+                    ex.enabled = true;
+                } else {
+                    c.targets.push(MonitorTarget {
+                        name: target_name.clone(),
+                        channel_id: ev.channel_id.clone(),
+                        chat_type: if is_grp { "group".into() } else { "user".into() },
+                        enabled: true,
+                        reply_mode: "auto".into(),
+                        trigger_mode: if is_grp { "keyword".into() } else { "all".into() },
+                        triggers: Vec::new(),
+                        important_keywords: vec!["@所有人".into(), "重要".into(), "通知".into(), "救命".into()],
+                        cooldown_seconds: if is_grp { 10 } else { 5 },
+                        custom_note: "主人主动巡检加入白名单".into(),
+                        skill_name: String::new(),
+                        model_policy: "balanced".into(),
+                        ai_tag: c.default_ai_tag.clone(),
+                        multi_bubble: true,
+                        enable_mentions: is_grp,
+                        enable_memes: true,
+                        enable_scroll_catchup: true,
+                        introduced: false,
+                    });
+                }
+            }) {
+                let mut allowed: Vec<String> = new_cfg
+                    .targets
+                    .iter()
+                    .filter(|t| t.enabled && t.channel_id == ev.channel_id)
+                    .map(|t| t.name.clone())
+                    .collect();
+                for o in &new_cfg.owner_channels {
+                    if !allowed.iter().any(|x| x == o) {
+                        allowed.push(o.clone());
+                    }
+                }
+                driver.sync_whitelist(allowed);
+            }
+
+            match driver.inspect_thread(&target_name).await {
+                Ok(found) if !found.is_empty() => {
+                    let preview: String = found
+                        .iter()
+                        .map(|e| e.combined_text())
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    state.memory.add_trace_event(
+                        &ev.channel_id,
+                        tid,
+                        "info",
+                        "inspect",
+                        &target_name,
+                        &format!("主动切窗口巡检「{}」发现 {} 条待回消息：{}", target_name, found.len(), preview),
+                        &serde_json::json!({"target": target_name, "found": found.len(), "preview": preview}).to_string(),
+                    );
+                    if let Some(tx) = requeue_tx {
+                        for fev in found {
+                            let _ = tx.send(fev);
+                        }
+                    }
+                    inspect_notes.push(format!("已切去「{}」看到新消息「{}」，正在自动回复", target_name, preview.chars().take(36).collect::<String>()));
+                }
+                Ok(_) => {
+                    state.memory.add_trace_event(
+                        &ev.channel_id,
+                        tid,
+                        "info",
+                        "inspect",
+                        &target_name,
+                        &format!("主动切窗口巡检「{}」完成：当前未发现新的未回复消息", target_name),
+                        &serde_json::json!({"target": target_name, "found": 0}).to_string(),
+                    );
+                    inspect_notes.push(format!("刚切进「{}」看过，目前没有新的未回复消息", target_name));
+                }
+                Err(e) => {
+                    state.memory.add_trace_event(
+                        &ev.channel_id,
+                        tid,
+                        "error",
+                        "inspect",
+                        &target_name,
+                        &format!("主动切窗口巡检「{}」失败：{e}", target_name),
+                        "{}",
+                    );
+                    inspect_notes.push(format!("巡检「{}」失败：{e}", target_name));
+                }
+            }
+        }
+        if !inspect_notes.is_empty() {
+            owner_bubbles.push(format!("（巡检实况：{}）", inspect_notes.join("；")));
+        }
+    }
+
     let mut attachments = Vec::new();
     if !plan.meme_text.is_empty() && ev.target.enable_memes && !is_self_chat_name(&ev.target.name) {
         if let Ok(mp) = generate_meme_card(
@@ -1551,15 +1759,37 @@ fn is_owner_trigger(text: &str, configured_triggers: &[String]) -> bool {
         || configured_triggers.iter().any(|kw| t.contains(kw))
 }
 
+/// Smartly infers whether a cross-session target is a group chat vs 1:1 DM.
+fn infer_cross_is_group(raw_chat_type: &str, target_name: &str) -> bool {
+    match raw_chat_type.trim().to_lowercase().as_str() {
+        "user" | "dm" | "friend" => false,
+        "group" => true,
+        _ => {
+            target_name.contains('群')
+                || target_name.contains("大家庭")
+                || target_name.contains("聚集地")
+                || target_name.contains("资料库")
+                || target_name.contains('(')
+                || target_name.contains('（')
+        }
+    }
+}
+
 /// Platform-agnostic driver polling loop consuming `CanonicalEvent`s from all registered `ChannelDriver`s.
 async fn driver_poll_loop(
     state: Arc<ControlPlaneState>,
     drivers: Vec<Arc<dyn ChannelDriver>>,
     dispatcher: Arc<LaneDispatcher>,
+    mut requeue_rx: mpsc::UnboundedReceiver<CanonicalEvent>,
     cancel: CancellationToken,
 ) {
     loop {
         let cfg = state.config_store.get();
+
+        while let Ok(insp_ev) = requeue_rx.try_recv() {
+            let latest_cfg = state.config_store.get();
+            route_canonical_event(&state, &latest_cfg, &dispatcher, insp_ev).await;
+        }
 
         for driver in &drivers {
             let cid = driver.channel_id().to_string();
@@ -1603,6 +1833,12 @@ async fn driver_poll_loop(
         let wait = Duration::from_secs_f64(cfg.poll_interval_seconds.clamp(1.5, 30.0));
         tokio::select! {
             _ = cancel.cancelled() => break,
+            maybe_insp = requeue_rx.recv() => {
+                if let Some(insp_ev) = maybe_insp {
+                    let latest_cfg = state.config_store.get();
+                    route_canonical_event(&state, &latest_cfg, &dispatcher, insp_ev).await;
+                }
+            }
             _ = tokio::time::sleep(wait) => {}
         }
     }
@@ -1641,10 +1877,12 @@ async fn route_canonical_event(
         .filter_map(|p| std::path::Path::new(p).file_name().and_then(|n| n.to_str()))
         .collect::<Vec<_>>()
         .join(",");
-    let hash = if img_key.is_empty() {
-        format!("{}::{}", target.name, text_clean)
-    } else {
-        format!("{}::{}::{}", target.name, text_clean, img_key)
+    let anchor = ev.turn_anchor.trim();
+    let hash = match (anchor.is_empty(), img_key.is_empty()) {
+        (true, true) => format!("{}::{}", target.name, text_clean),
+        (true, false) => format!("{}::{}::{}", target.name, text_clean, img_key),
+        (false, true) => format!("{}::{}::{}", target.name, anchor, text_clean),
+        (false, false) => format!("{}::{}::{}::{}", target.name, anchor, text_clean, img_key),
     };
     if state
         .memory
@@ -1874,10 +2112,12 @@ async fn main() -> Result<()> {
     });
 
     let cancel = CancellationToken::new();
+    let (requeue_tx, requeue_rx) = mpsc::unbounded_channel::<CanonicalEvent>();
     let dispatcher = Arc::new(LaneDispatcher::new(
         Arc::new(driver_map),
         state.clone(),
         sandbox.clone(),
+        requeue_tx,
         cancel.clone(),
     ));
 
@@ -1886,6 +2126,7 @@ async fn main() -> Result<()> {
         state.clone(),
         driver_list,
         dispatcher.clone(),
+        requeue_rx,
         cancel.clone(),
     ));
 

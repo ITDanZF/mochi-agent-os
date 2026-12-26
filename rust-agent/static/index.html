@@ -1231,7 +1231,7 @@
       logsSeq: 0,
     };
 
-    const SAFE_REPLY_SKILLS = ['wechat-auto-reply', 'humanizer-zh'];
+    const SAFE_REPLY_SKILLS = ['wechat-auto-reply', 'tieba-banter-style', 'humanizer-zh'];
 
     function toast(msg, kind = 'info') {
       const wrap = document.getElementById('toastWrap');
@@ -2052,6 +2052,7 @@
       gate: '⑤ 评估与质检',
       quality_gate: '⑤ 人设质检',
       cross_send: '⑥ 跨会话调度',
+      inspect: '⑥ 主动巡检',
       send: '⑥ 核验发送',
       driver_send: '⑥ 核验发送',
       whitelist: '白名单配置',

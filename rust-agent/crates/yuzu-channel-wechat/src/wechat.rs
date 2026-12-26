@@ -7,9 +7,9 @@
 
 use crate::actor::{UiActorHandle, UiJob};
 use crate::inbox::{
-    clean_sidebar_row_title, crop_active_sidebar_preview, crop_sidebar_text_strip,
-    detect_unread_badges, dhash_hamming, header_matches_target, mask_non_text_bubbles,
-    sidebar_row_matches_target, FrameDiffer, UnreadBadge,
+    clean_sidebar_row_title, crop_active_sidebar_preview, detect_unread_badges, dhash_hamming,
+    enumerate_sidebar_rows, header_matches_target, mask_non_text_bubbles,
+    preview_looks_like_self_reply, sidebar_row_matches_target, FrameDiffer, UnreadBadge,
 };
 use crate::ocr::{OcrEngine, OcrLine, TesseractOcrEngine};
 use crate::x11::{
@@ -77,6 +77,7 @@ struct DriverRuntimeInner {
     whitelist: RwLock<HashSet<String>>,
     owner_channels: RwLock<HashSet<String>>,
     visible_sidebar: RwLock<Vec<(VisibleThreadSummary, i32, i32)>>,
+    last_sidebar_previews: Mutex<HashMap<String, String>>,
     differ: Mutex<FrameDiffer>,
     last_full_ocr: Mutex<Option<Instant>>,
     last_health: RwLock<DriverHealth>,
@@ -237,7 +238,7 @@ impl DriverRuntimeInner {
                 }
             }
         }
-        let unread_coords = whitelisted_unread_coords;
+        let mut unread_coords = whitelisted_unread_coords;
 
         let (header_img, header_left, header_bottom) = self.crop_header_region(&img);
         let hw = header_img.width();
@@ -255,8 +256,57 @@ impl DriverRuntimeInner {
 
         let title = Self::extract_header_title(&header_lines, hw);
 
-        // Refresh 3rd-person global sidebar snapshot (all visible chats + previews + click coordinates) in 1 OCR call
+        // Refresh calibrated per-row 3rd-person global sidebar snapshot + Preview-Diff Auto-Switch
+        // (catches whitelisted chats whose preview changed even WITHOUT a red dot, e.g. phone-read sync!)
         self.refresh_visible_sidebar(&img, &badges).await;
+        {
+            let active_canon = self.match_whitelist_canonical(&title);
+            let wl_list: Vec<String> = self
+                .whitelist
+                .read()
+                .expect("whitelist lock")
+                .iter()
+                .cloned()
+                .collect();
+            let sb = self.visible_sidebar.read().expect("sidebar lock").clone();
+            let mut prev_map = self.last_sidebar_previews.lock().expect("preview lock");
+            for (row, cx, cy) in sb {
+                let Some(canon) = wl_list
+                    .iter()
+                    .find(|w| sidebar_row_matches_target(&row.title, w))
+                    .cloned()
+                else {
+                    continue;
+                };
+                if is_self_chat_target(&canon) {
+                    continue;
+                }
+                let p = row.preview.trim().to_string();
+                let is_active = active_canon.as_deref() == Some(canon.as_str());
+                if is_active {
+                    if !p.is_empty() {
+                        prev_map.insert(canon, p);
+                    }
+                    continue;
+                }
+                if !p.is_empty() && !preview_looks_like_self_reply(&p) {
+                    let changed = prev_map.get(&canon).map(|old| old != &p).unwrap_or(true);
+                    if changed {
+                        info!(
+                            target = %canon,
+                            preview = %p,
+                            "sidebar preview changed without red dot; scheduling inspection click"
+                        );
+                        prev_map.insert(canon, p);
+                        if !unread_coords.iter().any(|&(_, ey)| (ey - cy).abs() < 20) {
+                            unread_coords.push((cx, cy));
+                        }
+                    }
+                } else if !p.is_empty() {
+                    prev_map.insert(canon, p);
+                }
+            }
+        }
 
         let msg_top = header_bottom;
         let msg_left = (header_left + 60).min(w.saturating_sub(120));
@@ -480,53 +530,98 @@ impl DriverRuntimeInner {
         })
     }
 
+    /// Actively navigates WeChat to `target` (direct sidebar row click if visible, else Ctrl+F search)
+    /// and returns a fresh full snapshot so OwnerZone can inspect ANY chat even without a red dot.
+    async fn inspect_target_inner(&self, target: &str) -> Result<WeChatSnapshot> {
+        let Some((win, rect)) = find_wechat_window()? else {
+            bail!("未检测到运行中的微信窗口，无法巡检会话");
+        };
+        let (st, mut active_title) = self.read_header_only(win, rect).await?;
+        if st != WeChatState::Ready {
+            bail!("微信当前未就绪（{st:?}），无法巡检会话");
+        }
+        if !header_matches_target(&active_title, target) {
+            let direct_click = self
+                .visible_sidebar
+                .read()
+                .expect("sidebar lock")
+                .iter()
+                .find(|(item, _, _)| sidebar_row_matches_target(&item.title, target))
+                .map(|(_, cx, cy)| (*cx, *cy));
+            if let Some((cx, cy)) = direct_click {
+                let _ = click_window_rel(win, rect, cx, cy).await;
+                let (_, verified) = self.read_header_only(win, rect).await?;
+                active_title = verified;
+            }
+            if !header_matches_target(&active_title, target) {
+                search_and_open_chat(win, rect, target).await?;
+                let (_, verified) = self.read_header_only(win, rect).await?;
+                active_title = verified;
+            }
+        }
+        if !header_matches_target(&active_title, target) {
+            bail!("未能切换到目标会话 `{target}`（当前激活标题为 `{active_title}`）");
+        }
+        self.differ.lock().expect("differ lock").reset();
+        self.capture_snapshot(true).await
+    }
+
     async fn refresh_visible_sidebar(&self, img: &image::DynamicImage, badges: &[UnreadBadge]) {
-        let Some((strip, list_top, row_h, click_x, max_rows)) =
-            crop_sidebar_text_strip(img, &self.geom)
-        else {
+        let rows = enumerate_sidebar_rows(img, &self.geom);
+        if rows.is_empty() {
             return;
-        };
-        let Ok(lines) = self.ocr.recognize(&strip).await else {
-            return;
-        };
+        }
         let unread_rows: HashSet<usize> = badges.iter().map(|b| b.row_index).collect();
-        let mut row_titles: Vec<Vec<String>> = vec![Vec::new(); max_rows];
-        let mut row_previews: Vec<Vec<String>> = vec![Vec::new(); max_rows];
-        for l in lines {
-            let txt = l.text.trim();
-            if txt.is_empty() {
-                continue;
-            }
-            let cy = (l.top + l.bottom) * 0.5;
-            let row = (cy / row_h as f32).floor() as usize;
-            if row >= max_rows {
-                continue;
-            }
-            let in_row_y = cy - (row as f32 * row_h as f32);
-            if in_row_y < (row_h as f32 * 0.48) {
-                row_titles[row].push(txt.to_string());
-            } else {
-                row_previews[row].push(txt.to_string());
+        let mut join_set = tokio::task::JoinSet::new();
+        for row in rows {
+            let ocr = self.ocr.clone();
+            let (tx, ty, tw, th) = row.title_crop;
+            let (px, py, pw, ph) = row.preview_crop;
+            let title_img = img.crop_imm(tx, ty, tw, th);
+            let prev_img = img.crop_imm(px, py, pw, ph);
+            let has_unread = unread_rows.contains(&row.row_index);
+            join_set.spawn(async move {
+                let (t_res, p_res) = tokio::join!(ocr.recognize(&title_img), ocr.recognize(&prev_img));
+                let raw_title = t_res
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|l| l.text.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let title = clean_sidebar_row_title(&raw_title);
+                let preview = p_res
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|l| l.text.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (
+                    row.row_index,
+                    VisibleThreadSummary {
+                        title,
+                        preview,
+                        has_unread,
+                    },
+                    row.click_x,
+                    row.click_y,
+                )
+            });
+        }
+        let mut collected = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((idx, summary, cx, cy)) = res {
+                if !summary.title.is_empty() {
+                    collected.push((idx, summary, cx, cy));
+                }
             }
         }
-        let mut parsed = Vec::new();
-        for r in 0..max_rows {
-            let title = clean_sidebar_row_title(&row_titles[r].join(" "));
-            if title.is_empty() {
-                continue;
-            }
-            let preview = row_previews[r].join(" ").trim().to_string();
-            let click_y = (list_top + (r as u32) * row_h + row_h / 2) as i32;
-            parsed.push((
-                VisibleThreadSummary {
-                    title,
-                    preview,
-                    has_unread: unread_rows.contains(&r),
-                },
-                click_x,
-                click_y,
-            ));
-        }
+        collected.sort_by_key(|(idx, _, _, _)| *idx);
+        let parsed: Vec<(VisibleThreadSummary, i32, i32)> = collected
+            .into_iter()
+            .map(|(_, s, cx, cy)| (s, cx, cy))
+            .collect();
         if !parsed.is_empty() {
             *self.visible_sidebar.write().expect("sidebar lock") = parsed;
         }
@@ -572,9 +667,10 @@ impl DriverRuntimeInner {
 pub struct WeChatDriver {
     inner: Arc<DriverRuntimeInner>,
     actor: UiActorHandle<WeChatSnapshot, ActionReceipt>,
-    /// Tracks per-chat seen OCR lines inside the driver so initial restart baseline is seeded
-    /// without replaying history, and burst messages are collected as a full batch.
-    seeded_baselines: Mutex<HashMap<String, HashSet<String>>>,
+    /// Tracks `(turn_anchor, seen_texts_in_turn)` per chat: deduplicates within the same turn,
+    /// and resets cleanly whenever our bot sends a NEW right-side reply so humans can repeat
+    /// messages like "在吗" or re-test the same sentence on a later turn!
+    seeded_baselines: Mutex<HashMap<String, (String, HashSet<String>)>>,
     /// Perceptual dHash history per chat so animated stickers don't re-trigger on frame changes.
     seen_media_dhashes: Mutex<HashMap<String, Vec<u64>>>,
 }
@@ -599,6 +695,7 @@ impl WeChatDriver {
             whitelist: RwLock::new(wl),
             owner_channels: RwLock::new(owners),
             visible_sidebar: RwLock::new(Vec::new()),
+            last_sidebar_previews: Mutex::new(HashMap::new()),
             differ: Mutex::new(FrameDiffer::default()),
             last_full_ocr: Mutex::new(None),
             last_health: RwLock::new(DriverHealth {
@@ -628,6 +725,9 @@ impl WeChatDriver {
                         }
                         .await;
                         let _ = reply.send(res);
+                    }
+                    UiJob::InspectTarget { target, reply } => {
+                        let _ = reply.send(inner.inspect_target_inner(&target).await);
                     }
                     UiJob::AtomicSend {
                         target,
@@ -696,6 +796,11 @@ impl WeChatDriver {
         // Only self-chat (`文件传输助手`) shows owner's own input on the right side.
         // Owner 1:1 DMs still show the owner's incoming messages on the left side!
         let is_self_chat = is_self_chat_target(&canonical_target);
+        let turn_anchor = if is_self_chat {
+            String::new()
+        } else {
+            compute_turn_anchor(&snap.messages)
+        };
 
         let mut baselines = self.seeded_baselines.lock().expect("baseline lock");
         let mut media_seen = self.seen_media_dhashes.lock().expect("media dhash lock");
@@ -713,7 +818,7 @@ impl WeChatDriver {
             }
 
             // Recover pending unreplied incoming message(s) (text AND/OR stickers/images) on first scan:
-            // - Entered via unread red badge: recover the final contiguous left-side items.
+            // - Entered via unread badge / preview change / inspect: recover trailing left-side items.
             // - Opened on startup/hot-upgrade: recover ONLY if strictly AFTER our last right-side reply.
             let pending_items = if !is_self_chat {
                 collect_trailing_unreplied_left(&snap.messages, !from_unread_badge)
@@ -727,9 +832,10 @@ impl WeChatDriver {
                     seeded = set.len(),
                     emitted_pending = pending_items.len(),
                     from_unread_badge = from_unread_badge,
+                    turn_anchor = %turn_anchor,
                     "recovered pending incoming message(s) on initial scan"
                 );
-                baselines.insert(canonical_target.clone(), set);
+                baselines.insert(canonical_target.clone(), (turn_anchor.clone(), set));
                 media_seen.insert(canonical_target.clone(), dhashes);
                 let mut blocks = Vec::new();
                 for item in pending_items {
@@ -754,18 +860,26 @@ impl WeChatDriver {
                     sender_name: canonical_target,
                     is_self: false,
                     blocks,
+                    turn_anchor,
                     occurred_at: DriverRuntimeInner::now_str(),
                 }];
             }
 
             info!(target = %canonical_target, count = set.len(), "seeded WeChat driver baseline");
-            baselines.insert(canonical_target.clone(), set);
+            baselines.insert(canonical_target.clone(), (turn_anchor, set));
             media_seen.insert(canonical_target, dhashes);
             return Vec::new();
         }
 
-        let seen = baselines.get_mut(&canonical_target).unwrap();
+        let (prev_anchor, seen) = baselines.get_mut(&canonical_target).unwrap();
         let seen_dh = media_seen.entry(canonical_target.clone()).or_default();
+        // Turn-Anchored Dedup: once our bot sends a NEW right-side reply, the turn anchor advances!
+        // Clear per-turn seen text so repeated user phrases ("在吗" / re-test sentences) ALWAYS trigger cleanly.
+        if !is_self_chat && !turn_anchor.is_empty() && *prev_anchor != turn_anchor {
+            *prev_anchor = turn_anchor.clone();
+            seen.clear();
+            seen_dh.clear();
+        }
         // Bottom-of-thread invariant: in non-self chats, a genuinely new incoming message
         // (text OR sticker/image) ALWAYS appears strictly below our own last right-side reply.
         let start_idx = if !is_self_chat {
@@ -849,6 +963,7 @@ impl WeChatDriver {
             sender_name: canonical_target,
             is_self: is_self_batch && is_self_chat,
             blocks,
+            turn_anchor,
             occurred_at: DriverRuntimeInner::now_str(),
         }]
     }
@@ -900,6 +1015,52 @@ impl ChannelDriver for WeChatDriver {
             .iter()
             .map(|(s, _, _)| s.clone())
             .collect()
+    }
+
+    async fn inspect_thread(&self, target: &str) -> Result<Vec<CanonicalEvent>> {
+        let snap = self.actor.inspect_target(target.to_string()).await?;
+        let mut events = self.extract_events_from_snapshot(&snap, true);
+        // Even if already baselined in this turn, return any trailing unreplied left messages
+        // strictly below our last right-side reply so explicit Owner inspection sees them!
+        if events.is_empty() && snap.state == WeChatState::Ready && !is_self_chat_target(target) {
+            let pending = collect_trailing_unreplied_left(&snap.messages, false);
+            if !pending.is_empty() {
+                let turn_anchor = compute_turn_anchor(&snap.messages);
+                let canon = self
+                    .inner
+                    .match_whitelist_canonical(&snap.active_chat_title)
+                    .unwrap_or_else(|| target.to_string());
+                let mut blocks = Vec::new();
+                for item in pending {
+                    let t = item.text.trim();
+                    if let Some(p) = item.image_path {
+                        blocks.push(ContentBlock::Image {
+                            local_path: PathBuf::from(p),
+                            caption: (!t.is_empty()).then(|| t.to_string()),
+                        });
+                    } else if !t.is_empty() {
+                        blocks.push(ContentBlock::Text { text: t.to_string() });
+                    }
+                }
+                if !blocks.is_empty() {
+                    events.push(CanonicalEvent {
+                        event_id: format!("wx-insp-{}", Local::now().timestamp_millis()),
+                        channel_id: "wechat".into(),
+                        account_id: "default".into(),
+                        thread_id: canon.clone(),
+                        thread_title: canon.clone(),
+                        thread_kind: ThreadKind::Direct,
+                        sender_handle: canon.clone(),
+                        sender_name: canon,
+                        is_self: false,
+                        blocks,
+                        turn_anchor,
+                        occurred_at: DriverRuntimeInner::now_str(),
+                    });
+                }
+            }
+        }
+        Ok(events)
     }
 
     async fn poll_events(&self) -> Result<Vec<CanonicalEvent>> {
@@ -970,6 +1131,35 @@ pub async fn send_meme_helper(path: &Path) -> bool {
 fn is_self_chat_target(target: &str) -> bool {
     let t = target.trim();
     t.contains("文件传输助手") || t.eq_ignore_ascii_case("file transfer")
+}
+
+/// Computes a compact deterministic FNV-1a anchor from the last `right`-side message (text or media dHash)
+/// so deduplication is scoped to the current reply turn instead of permanently blocking repeated user phrases.
+fn compute_turn_anchor(messages: &[ChatMessage]) -> String {
+    let Some(last_right) = messages
+        .iter()
+        .rev()
+        .find(|m| m.side == "right" && (!m.text.trim().is_empty() || m.media_dhash.is_some()))
+    else {
+        return "t_init".into();
+    };
+    let mut h: u64 = 0xcbf29ce484222325;
+    let feed = if let Some(dh) = last_right.media_dhash {
+        format!("img:{:016x}", dh)
+    } else {
+        // Normalize whitespace/punctuation so tiny OCR jitter in our own bubble doesn't churn the anchor
+        last_right
+            .text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .take(24)
+            .collect()
+    };
+    for b in feed.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("t_{:012x}", h & 0xffff_ffff_ffff)
 }
 
 /// Extracts the trailing contiguous run of non-empty `left`-side messages/media after the last

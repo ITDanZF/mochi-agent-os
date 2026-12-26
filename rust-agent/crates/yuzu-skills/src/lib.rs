@@ -36,6 +36,7 @@ pub struct ActivatedSkill {
 /// Skills explicitly safe to activate in `UntrustedZone` (external whitelisted chats).
 const UNTRUSTED_SAFE_REPLY_SKILLS: &[&str] = &[
     "wechat-auto-reply",
+    "tieba-banter-style",
     "humanizer-zh",
 ];
 
