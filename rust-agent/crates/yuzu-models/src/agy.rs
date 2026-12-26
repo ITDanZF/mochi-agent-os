@@ -567,7 +567,7 @@ impl ModelAdapter for AgyHeadlessAdapter {
             .filter(|p| Path::new(p.as_str()).exists())
             .collect();
         if !existing_images.is_empty() {
-            combined_prompt.push_str("\n\n[多模态看图指令]\n对方发来了以下本地图片/表情包，请先调用读取文件工具真实查看图片画面（不要凭空编造画面），再结合图中的动作、情绪或文字依据当前 Persona 与 Skill 人设实时自然回复；最终只输出要求的 JSON 对象，且 bubbles 气泡正文中严禁出现文件路径或 Markdown 链接：\n");
+            combined_prompt.push_str("\n\n[多模态看图与防“看图说话”指令]\n对方发来了以下本地图片/表情包，请先调用读取文件工具真实查看图片（严禁凭空编造），但回复时**严禁像机器人一样播报或解释表情包画面细节**（绝对不要说“这OK手势还带颗小黄星”“你发了只穿盔甲的小猫”这类看图说话腔！），严格按三类自然处理：\n1) 礼貌收尾/确认型表情包（如「好的」「OK」「收到」「👍」「嗯嗯」「谢谢」）：如果上一轮对话已经自然结束、对方只是礼貌确认，直接返回 `{\"bubbles\":[],\"skip\":true,\"skip_reason\":\"对方发来收尾确认表情，自然结束当前回合\"}` 静默收尾，不要硬抢最后一句；\n2) 情绪/搞笑/斗图表情包：只顺着背后的情绪或意图自然接一句（绝不复述图里画了什么细节）；\n3) 实拍图/报错截图/信息图：直接针对图中的有效信息给出回应或建议，同样不念“我看到图片里…”。\n最终只输出要求的 JSON 对象，且 bubbles 气泡正文中严禁出现文件路径或 Markdown 链接：\n");
             for img_p in &existing_images {
                 combined_prompt.push_str(&format!("- {img_p}\n"));
                 if let Some(parent) = Path::new(img_p.as_str()).parent() {
