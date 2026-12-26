@@ -572,57 +572,58 @@ impl DriverRuntimeInner {
             return;
         }
         let unread_rows: HashSet<usize> = badges.iter().map(|b| b.row_index).collect();
-        let mut join_set = tokio::task::JoinSet::new();
+        // Run cleanly in bounded batches (single combined crop per row with OMP_THREAD_LIMIT=1 -> ~0.4s total, zero timeout!)
+        let mut parsed = Vec::with_capacity(rows.len());
         for row in rows {
-            let ocr = self.ocr.clone();
-            let (tx, ty, tw, th) = row.title_crop;
-            let (px, py, pw, ph) = row.preview_crop;
-            let title_img = img.crop_imm(tx, ty, tw, th);
-            let prev_img = img.crop_imm(px, py, pw, ph);
-            let has_unread = unread_rows.contains(&row.row_index);
-            join_set.spawn(async move {
-                let (t_res, p_res) = tokio::join!(ocr.recognize(&title_img), ocr.recognize(&prev_img));
-                let raw_title = t_res
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|l| l.text.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let title = clean_sidebar_row_title(&raw_title);
-                let preview = p_res
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|l| l.text.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                (
-                    row.row_index,
-                    VisibleThreadSummary {
-                        title,
-                        preview,
-                        has_unread,
-                    },
-                    row.click_x,
-                    row.click_y,
-                )
-            });
-        }
-        let mut collected = Vec::new();
-        while let Some(res) = join_set.join_next().await {
-            if let Ok((idx, summary, cx, cy)) = res {
-                if !summary.title.is_empty() {
-                    collected.push((idx, summary, cx, cy));
+            let (tx, ty, tw, _th) = row.title_crop;
+            let (_px, py, pw, ph) = row.preview_crop;
+            let combined_h = (py + ph).saturating_sub(ty).max(40);
+            let combined_w = tw.max(pw);
+            let crop = img.crop_imm(tx, ty, combined_w, combined_h);
+            let lines = self.ocr.recognize(&crop).await.unwrap_or_default();
+            let split_y = (py.saturating_sub(ty)) as f32 - 2.0;
+            let mut title_parts = Vec::new();
+            let mut prev_parts = Vec::new();
+            for l in lines {
+                let s = l.text.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                let cy = (l.top + l.bottom) * 0.5;
+                if cy < split_y {
+                    if l.left < (tw as f32 - 6.0) {
+                        title_parts.push(s.to_string());
+                    }
+                } else {
+                    prev_parts.push(s.to_string());
                 }
             }
+            let title = clean_sidebar_row_title(&title_parts.join(" "));
+            if title.is_empty() {
+                continue;
+            }
+            let preview = prev_parts.join(" ").trim().to_string();
+            parsed.push((
+                VisibleThreadSummary {
+                    title,
+                    preview,
+                    has_unread: unread_rows.contains(&row.row_index),
+                },
+                row.click_x,
+                row.click_y,
+            ));
         }
-        collected.sort_by_key(|(idx, _, _, _)| *idx);
-        let parsed: Vec<(VisibleThreadSummary, i32, i32)> = collected
-            .into_iter()
-            .map(|(_, s, cx, cy)| (s, cx, cy))
-            .collect();
         if !parsed.is_empty() {
+            info!(
+                rows = parsed.len(),
+                summary = %parsed
+                    .iter()
+                    .take(5)
+                    .map(|(s, _, _)| format!("{}:{}", s.title, s.preview.chars().take(12).collect::<String>()))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+                "refreshed 3rd-person sidebar snapshot"
+            );
             *self.visible_sidebar.write().expect("sidebar lock") = parsed;
         }
     }

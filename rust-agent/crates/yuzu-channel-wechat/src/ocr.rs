@@ -52,7 +52,21 @@ pub fn preprocess_for_tesseract(img: &DynamicImage) -> DynamicImage {
         }
     }
     let mean = sum as f32 / count.max(1) as f32;
-    let is_dark = mean < 115.0;
+    // Detect dark-mode gray/black OR WeChat active green sidebar row (#07C160, white text on green bg)
+    let rgb = img.to_rgb8();
+    let mut green_bg_px: u64 = 0;
+    let mut sample_px: u64 = 0;
+    for y in (0..h).step_by(2) {
+        for x in (0..w).step_by(2) {
+            let p = rgb.get_pixel(x, y);
+            sample_px += 1;
+            if p[1] >= 130 && (p[1] as i32 - p[0] as i32) >= 50 {
+                green_bg_px += 1;
+            }
+        }
+    }
+    let is_wechat_green = sample_px > 0 && (green_bg_px * 100 / sample_px) >= 40;
+    let is_dark = mean < 115.0 || is_wechat_green;
 
     let sw = w * OCR_SCALE;
     let sh = h * OCR_SCALE;
@@ -98,6 +112,7 @@ impl OcrEngine for TesseractOcrEngine {
         prepared.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
 
         let mut child = Command::new("tesseract")
+            .env("OMP_THREAD_LIMIT", "1")
             .args(["stdin", "stdout", "-l", &self.lang, "--psm", "6", "tsv"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
