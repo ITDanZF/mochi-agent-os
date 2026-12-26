@@ -1,0 +1,742 @@
+//! Cross-platform WeChat UI vision helpers:
+//! - Downsampled block FrameDiff (skips idle Tesseract OCR when pixels haven't changed)
+//! - Tight top-right avatar corner unread red-dot detector (avoids red-avatar false positives)
+//! - Row-title crop region so driver verifies whitelist BEFORE clicking any row (ZERO blind clicking)
+//! - Strict pre-send header title matcher (prevents cross-chat misrouting)
+
+use image::{DynamicImage, GenericImageView, Rgb, RgbImage};
+use std::collections::VecDeque;
+use yuzu_core::UiGeometryConfig;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadBadge {
+    pub row_index: usize,
+    pub click_x: i32,
+    pub click_y: i32,
+    /// Bounding box (x, y, w, h) of this row's title text for whitelist pre-check BEFORE clicking.
+    pub title_crop: (u32, u32, u32, u32),
+    pub red_pixels: u32,
+}
+
+/// Fast low-resolution grayscale frame differ to avoid redundant OCR on static screens.
+#[derive(Default)]
+pub struct FrameDiffer {
+    last_grid: Option<Vec<u8>>,
+}
+
+impl FrameDiffer {
+    const GRID_W: u32 = 32;
+    const GRID_H: u32 = 24;
+
+    pub fn compute_grid(img: &DynamicImage) -> Vec<u8> {
+        let small = img.thumbnail_exact(Self::GRID_W, Self::GRID_H).to_luma8();
+        small.into_raw()
+    }
+
+    /// Returns `true` if the frame changed globally (`mean >= min_mean_delta`) OR
+    /// locally (at least 3 grid cells shifted by >= 18 luminance, catching short 2-char bubbles immediately).
+    pub fn has_changed(&mut self, img: &DynamicImage, min_mean_delta: f32) -> bool {
+        let grid = Self::compute_grid(img);
+        let changed = match &self.last_grid {
+            None => true,
+            Some(prev) if prev.len() != grid.len() => true,
+            Some(prev) => {
+                let mut sum: u64 = 0;
+                let mut hot_cells: u32 = 0;
+                for (&a, &b) in prev.iter().zip(grid.iter()) {
+                    let diff = (a as i32 - b as i32).unsigned_abs();
+                    sum += diff as u64;
+                    if diff >= 18 {
+                        hot_cells += 1;
+                    }
+                }
+                let mean = sum as f32 / grid.len().max(1) as f32;
+                mean >= min_mean_delta || hot_cells >= 3
+            }
+        };
+        if changed {
+            self.last_grid = Some(grid);
+        }
+        changed
+    }
+
+    pub fn reset(&mut self) {
+        self.last_grid = None;
+    }
+}
+
+/// Scans the left session sidebar for WeChat unread red badges strictly in the top-right
+/// corner of each row's avatar (avoiding red-logo avatar false positives), and returns the
+/// row's title crop rect so the caller can OCR and verify whitelist BEFORE clicking.
+pub fn detect_unread_badges(img: &DynamicImage, geom: &UiGeometryConfig) -> Vec<UnreadBadge> {
+    let (w, h) = img.dimensions();
+    let list_left = geom.nav_rail_width_px.min(w.saturating_sub(1));
+    let list_right = geom.sidebar_right_px.min((w as f32 * 0.36) as u32).min(w);
+    // Calibrated on Linux WeChat 4.1 (854x640): search bar ends at y=76, Row 0 starts at y=80, row height=68px
+    let list_top = 80u32.min(h.saturating_sub(1));
+    let row_h = geom.session_row_height_px.max(66);
+
+    if list_right <= list_left + 80 || h <= list_top + row_h {
+        return Vec::new();
+    }
+
+    let rgb = img.to_rgb8();
+    // Strictly target the top-right corner of the 44x44 avatar where WeChat draws the #FA5151 badge (x=101..115)
+    let badge_x_start = list_left + 34;
+    let badge_x_end = (list_left + 54).min(list_right);
+    // Title text starts cleanly right of the badge edge (x=117..) and excludes trailing HH:MM timestamp
+    let title_x = (list_left + 53).min(list_right.saturating_sub(1));
+    let title_w = list_right.saturating_sub(title_x + 42).max(40);
+    let click_x = ((list_left + list_right) / 2) as i32;
+
+    let mut badges = Vec::new();
+    let max_rows = ((h - list_top) / row_h).min(10) as usize;
+    for row in 0..max_rows {
+        let y0 = list_top + (row as u32) * row_h;
+        let y1 = (y0 + 28).min(h);
+        let mut red_px = 0u32;
+        for y in (y0 + 2..y1).step_by(2) {
+            for x in (badge_x_start..badge_x_end).step_by(2) {
+                let p = rgb.get_pixel(x, y);
+                let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+                // WeChat unread red badge (#FA5151): bright red, low green & blue
+                if r >= 200 && g <= 90 && b <= 90 && (r - g) >= 120 && (r - b) >= 120 {
+                    red_px += 1;
+                }
+            }
+        }
+        // Real unread badge is a compact dot/pill (4..=90 sampled pixels); skip huge red graphics
+        if (4..=90).contains(&red_px) {
+            let title_y = (y0 + 10).min(h.saturating_sub(1));
+            let title_h = 30u32.min(h.saturating_sub(title_y)).max(12);
+            badges.push(UnreadBadge {
+                row_index: row,
+                click_x,
+                click_y: (y0 + row_h / 2) as i32,
+                title_crop: (title_x, title_y, title_w, title_h),
+                red_pixels: red_px,
+            });
+        }
+    }
+    badges
+}
+
+/// Crops the entire visible left-sidebar text column (titles + previews for up to 9 rows)
+/// in a single image so the driver can build a 3rd-person global sidebar snapshot with ONE OCR call.
+/// Returns `(crop, list_top, row_h, click_x, max_rows)`.
+pub fn crop_sidebar_text_strip(
+    img: &DynamicImage,
+    geom: &UiGeometryConfig,
+) -> Option<(DynamicImage, u32, u32, i32, usize)> {
+    let (w, h) = img.dimensions();
+    let list_left = geom.nav_rail_width_px.min(w.saturating_sub(1));
+    let list_right = geom.sidebar_right_px.min((w as f32 * 0.36) as u32).min(w);
+    let list_top = 80u32.min(h.saturating_sub(1));
+    let row_h = geom.session_row_height_px.max(68);
+    if list_right <= list_left + 90 || h <= list_top + row_h {
+        return None;
+    }
+    let text_x = (list_left + 53).min(list_right.saturating_sub(1));
+    let text_w = list_right.saturating_sub(text_x + 12).max(40);
+    let max_rows = ((h - list_top) / row_h).min(9) as usize;
+    if max_rows == 0 {
+        return None;
+    }
+    let strip_h = (max_rows as u32 * row_h).min(h - list_top);
+    let click_x = ((list_left + list_right) / 2) as i32;
+    Some((
+        img.crop_imm(text_x, list_top, text_w, strip_h),
+        list_top,
+        row_h,
+        click_x,
+        max_rows,
+    ))
+}
+
+/// Strips trailing `HH:MM` or `昨天 HH:MM` timestamps that may appear on the right edge of a sidebar row title.
+pub fn clean_sidebar_row_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut keep = tokens.len();
+    while keep > 1 {
+        let last = tokens[keep - 1];
+        let is_clock = last.len() <= 5
+            && last.contains(':')
+            && last.chars().all(|c| c.is_ascii_digit() || c == ':');
+        let is_day = matches!(last, "昨天" | "前天" | "星期一" | "星期二" | "星期三" | "星期四" | "星期五" | "星期六" | "星期日");
+        if is_clock || is_day {
+            keep -= 1;
+        } else {
+            break;
+        }
+    }
+    tokens[..keep].join(" ").trim().to_string()
+}
+
+/// Normalizes a WeChat header title by stripping spaces and trailing group member counts like `(6)` or `（12）`.
+pub fn normalize_chat_title(raw: &str) -> String {
+    let mut s = raw.trim().replace(' ', "");
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        if s.ends_with(close) {
+            if let Some(idx) = s.rfind(open) {
+                let inner = &s[idx + open.len_utf8()..s.len() - close.len_utf8()];
+                if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) {
+                    s = s[..idx].to_string();
+                }
+            }
+        }
+    }
+    s
+}
+
+/// Strict pre-send title match: exact match after removing spaces and trailing group counts.
+/// Prevents dangerous partial matches (e.g. `"张三"` will NEVER match `"张三丰"`).
+pub fn header_matches_target(header_title: &str, target: &str) -> bool {
+    let h = normalize_chat_title(header_title);
+    let t = normalize_chat_title(target);
+    !h.is_empty() && !t.is_empty() && h == t
+}
+
+/// Checks whether an OCR'd sidebar row title belongs to a whitelisted target.
+/// Sidebar rows may truncate long names with `...` or include trailing timestamps like `17:25`.
+pub fn sidebar_row_matches_target(row_ocr: &str, target: &str) -> bool {
+    let r = normalize_chat_title(row_ocr);
+    let t = normalize_chat_title(target);
+    if r.is_empty() || t.is_empty() {
+        return false;
+    }
+    // Strip stray badge edge artifacts and trailing HH:MM time if OCR merged it into the row title
+    let r_trimmed = r.trim_matches(|c: char| matches!(c, ')' | '(' | ']' | '[' | '|' | '·' | '.'));
+    let r_no_time = r_trimmed.trim_end_matches(|c: char| c.is_ascii_digit() || c == ':');
+    let clean = r_no_time.trim_end_matches("...").trim_end_matches('…');
+    if clean.is_empty() {
+        return false;
+    }
+    clean == t || (clean.chars().count() >= 3 && t.starts_with(clean))
+}
+
+/// A detected non-text media object (sticker, animated meme, or photo) masked before OCR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaskedMediaBox {
+    /// Bounding box in `msg_img` pixels: `(x, y, width, height)`.
+    pub rect: (u32, u32, u32, u32),
+    /// Horizontal placement inside `msg_img`: `"left"` | `"right"` | `"center"`.
+    pub side: String,
+    /// Perceptual 64-bit difference hash (dHash) for animation-tolerant deduplication.
+    pub dhash: u64,
+}
+
+/// Summary of pre-OCR message-pane segmentation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BubbleMaskStats {
+    pub is_dark_mode: bool,
+    pub kept_text_bubbles: usize,
+    pub masked_non_text_objects: usize,
+    pub media_objects: Vec<MaskedMediaBox>,
+}
+
+/// Computes a 64-bit perceptual difference hash (9x8 grayscale horizontal gradient).
+pub fn compute_dhash(img: &DynamicImage) -> u64 {
+    let small = img.thumbnail_exact(9, 8).to_luma8();
+    let mut hash = 0u64;
+    let mut bit = 0u32;
+    for y in 0..8 {
+        for x in 0..8 {
+            let left = small.get_pixel(x, y)[0];
+            let right = small.get_pixel(x + 1, y)[0];
+            if right > left {
+                hash |= 1u64 << bit;
+            }
+            bit += 1;
+        }
+    }
+    hash
+}
+
+#[inline]
+pub fn dhash_hamming(a: u64, b: u64) -> u32 {
+    (a ^ b).count_ones()
+}
+
+/// Crops the subtitle preview line (e.g. `[动画表情] 我不怕` or `[图片]`) of the currently
+/// selected green-highlighted row in WeChat's left session sidebar.
+pub fn crop_active_sidebar_preview(img: &DynamicImage, geom: &UiGeometryConfig) -> Option<DynamicImage> {
+    let (w, h) = img.dimensions();
+    let list_left = geom.nav_rail_width_px.min(w.saturating_sub(1));
+    let list_right = geom.sidebar_right_px.min((w as f32 * 0.36) as u32).min(w);
+    let list_top = 80u32.min(h.saturating_sub(1));
+    let row_h = geom.session_row_height_px.max(66);
+    if list_right <= list_left + 90 || h <= list_top + row_h {
+        return None;
+    }
+
+    let rgb = img.to_rgb8();
+    let max_rows = ((h - list_top) / row_h).min(10) as usize;
+    let mut best_row: Option<usize> = None;
+    let mut best_green = 0u32;
+
+    for row in 0..max_rows {
+        let y0 = list_top + (row as u32) * row_h;
+        let y1 = (y0 + row_h).min(h);
+        let mut green_px = 0u32;
+        for y in (y0 + 6..y1.saturating_sub(6)).step_by(4) {
+            for x in (list_left + 8..list_right.saturating_sub(8)).step_by(6) {
+                let p = rgb.get_pixel(x, y);
+                if is_wechat_green_px(p[0], p[1], p[2]) {
+                    green_px += 1;
+                }
+            }
+        }
+        if green_px > best_green {
+            best_green = green_px;
+            best_row = Some(row);
+        }
+    }
+
+    let row = best_row.filter(|_| best_green >= 35)?;
+    let y0 = list_top + (row as u32) * row_h;
+    let preview_x = (list_left + 53).min(list_right.saturating_sub(1));
+    let preview_w = list_right.saturating_sub(preview_x + 10).max(40);
+    let preview_y = (y0 + 34).min(h.saturating_sub(1));
+    let preview_h = 28u32.min(h.saturating_sub(preview_y)).max(12);
+    Some(img.crop_imm(preview_x, preview_y, preview_w, preview_h))
+}
+
+#[inline]
+fn rgb_luma(r: u8, g: u8, b: u8) -> i32 {
+    ((r as i32 * 299) + (g as i32 * 587) + (b as i32 * 114)) / 1000
+}
+
+#[inline]
+fn rgb_chroma(r: u8, g: u8, b: u8) -> i32 {
+    let max_c = r.max(g).max(b) as i32;
+    let min_c = r.min(g).min(b) as i32;
+    max_c - min_c
+}
+
+#[inline]
+fn is_wechat_green_px(r: u8, g: u8, b: u8) -> bool {
+    let (ri, gi, bi) = (r as i32, g as i32, b as i32);
+    gi >= 135 && (gi - ri) >= 24 && (gi - bi) >= 24
+}
+
+/// Estimates the dominant chat canvas RGB (WeChat Dark Mode ≈ [28,28,28], Light Mode ≈ [237,237,237])
+/// using a quantized 3D histogram over the message pane.
+fn estimate_canvas_rgb(rgb: &RgbImage) -> Rgb<u8> {
+    let (w, h) = rgb.dimensions();
+    let mut buckets: [u32; 64] = [0; 64]; // 64 neutral gray buckets (0..255 in steps of 4)
+    let mut sum_r: [u64; 64] = [0; 64];
+    let mut sum_g: [u64; 64] = [0; 64];
+    let mut sum_b: [u64; 64] = [0; 64];
+
+    for y in (0..h).step_by(3) {
+        for x in (0..w).step_by(3) {
+            let p = rgb.get_pixel(x, y);
+            if rgb_chroma(p[0], p[1], p[2]) <= 12 {
+                let luma = rgb_luma(p[0], p[1], p[2]).clamp(0, 255) as usize;
+                let idx = (luma / 4).min(63);
+                buckets[idx] += 1;
+                sum_r[idx] += p[0] as u64;
+                sum_g[idx] += p[1] as u64;
+                sum_b[idx] += p[2] as u64;
+            }
+        }
+    }
+
+    let mut best_idx = 7usize; // default ~28 (dark mode)
+    let mut best_cnt = 0u32;
+    for (idx, &cnt) in buckets.iter().enumerate() {
+        if cnt > best_cnt {
+            best_cnt = cnt;
+            best_idx = idx;
+        }
+    }
+    if best_cnt == 0 {
+        return Rgb([28, 28, 28]);
+    }
+    let c = best_cnt as u64;
+    Rgb([
+        (sum_r[best_idx] / c) as u8,
+        (sum_g[best_idx] / c) as u8,
+        (sum_b[best_idx] / c) as u8,
+    ])
+}
+
+/// Fundamental pre-OCR segmentation for WeChat message panes:
+/// Finds all connected non-canvas visual objects and masks out every non-text object
+/// (stickers, memes, photos, red packets, standalone timestamps) by painting them over with
+/// the exact canvas background color BEFORE Tesseract runs.
+///
+/// Only genuine WeChat left text bubbles (uniform neutral bubble fill) and right outgoing
+/// green text bubbles survive into the OCR input image — making sticker OCR hallucinations
+/// (like reading dog sticker eyes/nose as "yl / 38 / 二") structurally impossible.
+pub fn mask_non_text_bubbles(img: &DynamicImage) -> (DynamicImage, BubbleMaskStats) {
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w < 16 || h < 16 {
+        return (img.clone(), BubbleMaskStats::default());
+    }
+
+    let canvas = estimate_canvas_rgb(&rgb);
+    let canvas_luma = rgb_luma(canvas[0], canvas[1], canvas[2]);
+    let is_dark = canvas_luma < 115;
+
+    // Downsample 2x2 into a cell grid for fast (<0.3ms), gap-tolerant 4-connected BFS.
+    let gw = ((w + 1) / 2) as usize;
+    let gh = ((h + 1) / 2) as usize;
+    let total = gw * gh;
+
+    // Cell bitflags:
+    // bit 0: non-canvas foreground
+    // bit 1: left text bubble background
+    // bit 2: right WeChat green bubble background
+    // bit 3: colorful (non-green) pixel (chroma >= 32)
+    // bit 4: bright fill (dark mode luma >= 200)
+    let mut flags = vec![0u8; total];
+
+    for gy in 0..gh {
+        let py = (gy as u32 * 2).min(h - 1);
+        for gx in 0..gw {
+            let px = (gx as u32 * 2).min(w - 1);
+            let p = rgb.get_pixel(px, py);
+            let (r, g, b) = (p[0], p[1], p[2]);
+            let luma = rgb_luma(r, g, b);
+            let chroma = rgb_chroma(r, g, b);
+
+            let is_canvas_px = chroma <= 10 && (luma - canvas_luma).abs() <= 6;
+            if is_canvas_px {
+                continue;
+            }
+
+            let mut f = 1u8; // foreground
+            let is_green = is_wechat_green_px(r, g, b);
+            if is_green {
+                f |= 4;
+            } else {
+                let is_left_bg = if is_dark {
+                    // Linux WeChat 4.1 dark left bubble is uniform neutral gray (~44..54 on ~28 canvas)
+                    chroma <= 12 && luma >= (canvas_luma + 10) && luma <= (canvas_luma + 42)
+                } else {
+                    // Light mode left bubble is uniform pure white (#FFFFFF on #EDEDED canvas)
+                    chroma <= 10 && luma >= 247
+                };
+                if is_left_bg {
+                    f |= 2;
+                }
+                if chroma >= 32 {
+                    f |= 8;
+                }
+                if is_dark && luma >= 200 {
+                    f |= 16;
+                }
+            }
+            flags[gy * gw + gx] = f;
+        }
+    }
+
+    let mut visited = vec![false; total];
+    let mut mask_cell = vec![false; total];
+    let mut queue = VecDeque::with_capacity(512);
+    let mut stats = BubbleMaskStats {
+        is_dark_mode: is_dark,
+        kept_text_bubbles: 0,
+        masked_non_text_objects: 0,
+        media_objects: Vec::new(),
+    };
+
+    for start in 0..total {
+        if visited[start] || (flags[start] & 1) == 0 {
+            continue;
+        }
+        visited[start] = true;
+        queue.clear();
+        queue.push_back(start);
+        let mut cells = Vec::with_capacity(128);
+        let mut left_bg_cnt = 0usize;
+        let mut right_bg_cnt = 0usize;
+        let mut colorful_cnt = 0usize;
+        let mut bright_cnt = 0usize;
+        let mut min_x = gw;
+        let mut max_x = 0usize;
+        let mut min_y = gh;
+        let mut max_y = 0usize;
+
+        while let Some(idx) = queue.pop_front() {
+            cells.push(idx);
+            let f = flags[idx];
+            if (f & 2) != 0 {
+                left_bg_cnt += 1;
+            }
+            if (f & 4) != 0 {
+                right_bg_cnt += 1;
+            }
+            if (f & 8) != 0 {
+                colorful_cnt += 1;
+            }
+            if (f & 16) != 0 {
+                bright_cnt += 1;
+            }
+            let x = idx % gw;
+            let y = idx / gw;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+
+            if x > 0 {
+                let n = idx - 1;
+                if !visited[n] && (flags[n] & 1) != 0 {
+                    visited[n] = true;
+                    queue.push_back(n);
+                }
+            }
+            if x + 1 < gw {
+                let n = idx + 1;
+                if !visited[n] && (flags[n] & 1) != 0 {
+                    visited[n] = true;
+                    queue.push_back(n);
+                }
+            }
+            if y > 0 {
+                let n = idx - gw;
+                if !visited[n] && (flags[n] & 1) != 0 {
+                    visited[n] = true;
+                    queue.push_back(n);
+                }
+            }
+            if y + 1 < gh {
+                let n = idx + gw;
+                if !visited[n] && (flags[n] & 1) != 0 {
+                    visited[n] = true;
+                    queue.push_back(n);
+                }
+            }
+        }
+
+        let area = cells.len();
+        let bw = max_x - min_x + 1;
+        let bh = max_y - min_y + 1;
+        let left_ratio = left_bg_cnt as f32 / area as f32;
+        let right_ratio = right_bg_cnt as f32 / area as f32;
+        let colorful_ratio = colorful_cnt as f32 / area as f32;
+        let bright_ratio = bright_cnt as f32 / area as f32;
+
+        // Genuine text bubble criteria:
+        // - Minimum bubble size (>= 12x7 in 2x2 cells = 24x14px, so scrolled half-bubbles still pass)
+        // - Either a WeChat green outgoing bubble (right_ratio >= 0.35), OR
+        //   a neutral left text bubble (left_ratio >= 0.35, low color saturation, not a white-bg meme/photo)
+        let is_valid_bubble = bw >= 10
+            && bh >= 6
+            && (right_ratio >= 0.35
+                || (left_ratio >= 0.35
+                    && colorful_ratio <= 0.18
+                    && (!is_dark || bright_ratio <= 0.38)));
+
+        if is_valid_bubble {
+            stats.kept_text_bubbles += 1;
+        } else {
+            let px_x = ((min_x as u32) * 2).min(w.saturating_sub(1));
+            let px_y = ((min_y as u32) * 2).min(h.saturating_sub(1));
+            let px_w = ((bw as u32) * 2).min(w.saturating_sub(px_x));
+            let px_h = ((bh as u32) * 2).min(h.saturating_sub(px_y));
+            if area >= 64 {
+                // Count substantial masked objects (stickers, images, media cards)
+                stats.masked_non_text_objects += 1;
+                if px_w >= 52 && px_h >= 52 {
+                    let left_ratio = px_x as f32 / w.max(1) as f32;
+                    let right_ratio = (px_x + px_w) as f32 / w.max(1) as f32;
+                    let side = if right_ratio > 0.72 && left_ratio > 0.25 {
+                        "right"
+                    } else if left_ratio < 0.38 {
+                        "left"
+                    } else {
+                        "center"
+                    };
+                    let crop = img.crop_imm(px_x, px_y, px_w, px_h);
+                    stats.media_objects.push(MaskedMediaBox {
+                        rect: (px_x, px_y, px_w, px_h),
+                        side: side.into(),
+                        dhash: compute_dhash(&crop),
+                    });
+                }
+            }
+            for idx in cells {
+                let cx = idx % gw;
+                let cy = idx / gw;
+                // Dilate mask by 1 cell (2px) to cleanly erase anti-aliased sticker borders
+                let y0 = cy.saturating_sub(1);
+                let y1 = (cy + 1).min(gh - 1);
+                let x0 = cx.saturating_sub(1);
+                let x1 = (cx + 1).min(gw - 1);
+                for my in y0..=y1 {
+                    for mx in x0..=x1 {
+                        mask_cell[my * gw + mx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = rgb;
+    for y in 0..h {
+        let gy = (y / 2) as usize;
+        for x in 0..w {
+            let gx = (x / 2) as usize;
+            if mask_cell[gy * gw + gx] {
+                out.put_pixel(x, y, canvas);
+            }
+        }
+    }
+
+    stats.media_objects.sort_by_key(|m| m.rect.1);
+    (DynamicImage::ImageRgb8(out), stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgb, RgbImage};
+
+    #[test]
+    fn header_match_allows_group_count_but_blocks_prefix_collisions() {
+        assert!(header_matches_target("文件传输助手", "文件传输助手"));
+        assert!(header_matches_target("示例群聊 (6)", "示例群聊"));
+        assert!(header_matches_target("示例群聊（12）", "示例群聊"));
+        assert!(!header_matches_target("张三丰", "张三"));
+        assert!(!header_matches_target("", "文件传输助手"));
+    }
+
+    #[test]
+    fn sidebar_row_matcher_rejects_non_whitelist_service_accounts() {
+        assert!(sidebar_row_matches_target("文件传输助手 11:05", "文件传输助手"));
+        assert!(sidebar_row_matches_target("示例群聊", "示例群聊"));
+        assert!(!sidebar_row_matches_target("深圳社保 17:25", "文件传输助手"));
+        assert!(!sidebar_row_matches_target("雀巢专业在线", "示例群聊"));
+        assert!(!sidebar_row_matches_target("爱婴岛官方", "示例群聊"));
+    }
+
+    #[test]
+    fn detects_top_right_unread_dot_and_ignores_center_red_avatar() {
+        let mut rgb = RgbImage::from_pixel(900, 640, Rgb([30, 30, 30]));
+        let geom = UiGeometryConfig::default();
+
+        // Row 0: a red avatar centered at [list_left+12..list_left+32, y0+30..y0+54] -> NOT an unread badge
+        let row0_y = 80u32;
+        for y in row0_y + 30..row0_y + 54 {
+            for x in geom.nav_rail_width_px + 12..geom.nav_rail_width_px + 32 {
+                rgb.put_pixel(x, y, Rgb([235, 45, 45]));
+            }
+        }
+
+        // Row 1: genuine WeChat unread red badge at top-right corner of avatar
+        let row1_y = 80u32 + 66u32;
+        let badge_x = geom.nav_rail_width_px + 38;
+        for y in row1_y + 6..row1_y + 18 {
+            for x in badge_x..badge_x + 12 {
+                rgb.put_pixel(x, y, Rgb([250, 81, 81]));
+            }
+        }
+
+        let img = DynamicImage::ImageRgb8(rgb.clone());
+        let badges = detect_unread_badges(&img, &geom);
+        assert_eq!(badges.len(), 1);
+        assert_eq!(badges[0].row_index, 1);
+
+        let mut differ = FrameDiffer::default();
+        assert!(differ.has_changed(&img, 1.2));
+        assert!(!differ.has_changed(&img, 1.2));
+
+        // Simulate a small 2-char dark-mode bubble appearing in message pane (localized change < 1.2 global mean)
+        let mut rgb_bubble = rgb;
+        for y in 360..405 {
+            for x in 360..465 {
+                rgb_bubble.put_pixel(x, y, Rgb([90, 90, 90]));
+            }
+        }
+        let img_bubble = DynamicImage::ImageRgb8(rgb_bubble);
+        assert!(differ.has_changed(&img_bubble, 1.2));
+        assert!(!differ.has_changed(&img_bubble, 1.2));
+    }
+
+    #[test]
+    fn masks_colorful_and_bw_stickers_while_preserving_dark_text_bubbles() {
+        // Dark mode canvas (28,28,28)
+        let mut rgb = RgbImage::from_pixel(420, 380, Rgb([28, 28, 28]));
+
+        // 1. Left incoming text bubble ("相信你"): neutral gray (48,48,48) + white text strokes
+        for y in 20..58 {
+            for x in 14..100 {
+                rgb.put_pixel(x, y, Rgb([48, 48, 48]));
+            }
+        }
+        for y in 32..46 {
+            for x in 26..86 {
+                if (x + y) % 4 == 0 {
+                    rgb.put_pixel(x, y, Rgb([225, 225, 225]));
+                }
+            }
+        }
+
+        // 2. Colorful Shiba Inu sticker (fur + cream + dark eyes/nose lines)
+        for y in 80..190 {
+            for x in 20..140 {
+                let c = if y < 120 {
+                    Rgb([255, 232, 173]) // golden fur
+                } else if y < 165 {
+                    Rgb([255, 247, 211]) // cream snout
+                } else {
+                    Rgb([245, 245, 245]) // white outline
+                };
+                rgb.put_pixel(x, y, c);
+            }
+        }
+
+        // 3. Monochrome white-background panda sticker (熊猫头)
+        for y in 205..285 {
+            for x in 20..110 {
+                let c = if (x + y) % 9 == 0 {
+                    Rgb([20, 20, 20])
+                } else {
+                    Rgb([245, 245, 245])
+                };
+                rgb.put_pixel(x, y, c);
+            }
+        }
+
+        // 4. Right outgoing WeChat green text bubble
+        for y in 300..350 {
+            for x in 170..405 {
+                rgb.put_pixel(x, y, Rgb([52, 208, 140]));
+            }
+        }
+        for y in 316..334 {
+            for x in 190..385 {
+                if (x + y) % 5 == 0 {
+                    rgb.put_pixel(x, y, Rgb([15, 25, 20]));
+                }
+            }
+        }
+
+        let (masked, stats) = mask_non_text_bubbles(&DynamicImage::ImageRgb8(rgb));
+        assert!(stats.is_dark_mode);
+        assert_eq!(stats.kept_text_bubbles, 2); // left gray bubble + right green bubble
+        assert_eq!(stats.masked_non_text_objects, 2); // shiba sticker + bw panda sticker
+        assert_eq!(stats.media_objects.len(), 2);
+        assert_eq!(stats.media_objects[0].side, "left");
+        assert_eq!(stats.media_objects[1].side, "left");
+
+        let out = masked.to_rgb8();
+        // Left text bubble background & white text strokes both preserved
+        assert_eq!(*out.get_pixel(50, 38), Rgb([225, 225, 225]));
+        assert_eq!(*out.get_pixel(51, 38), Rgb([48, 48, 48]));
+        // Right green bubble background & dark text strokes both preserved
+        assert_eq!(*out.get_pixel(250, 320), Rgb([15, 25, 20]));
+        assert_eq!(*out.get_pixel(251, 320), Rgb([52, 208, 140]));
+        // Shiba sticker & B&W panda sticker completely painted over with dark canvas (28,28,28)
+        assert_eq!(*out.get_pixel(70, 120), Rgb([28, 28, 28]));
+        assert_eq!(*out.get_pixel(60, 240), Rgb([28, 28, 28]));
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "yuzu-control-plane"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+yuzu-core = { path = "../yuzu-core" }
+yuzu-models = { path = "../yuzu-models" }
+yuzu-memory = { path = "../yuzu-memory" }
+yuzu-skills = { path = "../yuzu-skills" }
+yuzu-channel-wechat = { path = "../yuzu-channel-wechat" }
+tokio.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+uuid.workspace = true

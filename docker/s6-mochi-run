@@ -1,0 +1,26 @@
+#!/usr/bin/with-contenv bash
+set -euo pipefail
+
+export HOME=/root
+export PATH="/usr/local/bin:/root/.local/bin:${PATH:-/usr/bin:/bin}"
+export DISPLAY="${DISPLAY:-:1}"
+export XAUTHORITY="${XAUTHORITY:-/config/.XDG/Xauthority}"
+export WECHAT_CONTAINER_MODE=1
+export AGENT_HOST="${AGENT_HOST:-0.0.0.0}"
+export AGENT_PORT="${AGENT_PORT:-18765}"
+export MOCHI_DATA_DIR="${MOCHI_DATA_DIR:-/app/data}"
+export MOCHI_PERSONA_DIR="${MOCHI_PERSONA_DIR:-/app/persona}"
+export MOCHI_ASSETS_DIR="${MOCHI_ASSETS_DIR:-/app/assets/expressions}"
+export LANG=zh_CN.UTF-8
+export LC_ALL=zh_CN.UTF-8
+
+# Wait briefly for Selkies Xvfb :1 authority file
+for _ in $(seq 1 30); do
+  if [ -f "$XAUTHORITY" ]; then
+    break
+  fi
+  sleep 0.5
+done
+
+cd /app
+exec /usr/local/bin/yuzu-agent

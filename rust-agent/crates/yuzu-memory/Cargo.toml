@@ -1,0 +1,16 @@
+[package]
+name = "yuzu-memory"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+yuzu-core = { path = "../yuzu-core" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

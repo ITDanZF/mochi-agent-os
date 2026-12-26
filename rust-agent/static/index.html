@@ -1,0 +1,2321 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Mochi Agent OS · 微信与模型控制台</title>
+  <style>
+    :root {
+      --bg: #F5F6F8;
+      --surface: #FFFFFF;
+      --surface-subtle: #F9FAFB;
+      --border: #E5E7EB;
+      --border-strong: #D1D5DB;
+      --ink: #111827;
+      --ink-2: #374151;
+      --muted: #6B7280;
+      --accent: #0F766E;
+      --accent-hover: #0D5E58;
+      --accent-soft: #ECFDF5;
+      --accent-border: #A7F3D0;
+      --accent-ink: #065F46;
+      --warn-bg: #FFFBEB;
+      --warn-border: #FDE68A;
+      --warn-ink: #92400E;
+      --danger: #DC2626;
+      --danger-soft: #FEF2F2;
+      --danger-border: #FECACA;
+      --radius-sm: 8px;
+      --radius: 12px;
+      --radius-lg: 14px;
+      --shadow-sm: 0 1px 2px rgba(17, 24, 39, 0.05);
+      --shadow-md: 0 8px 24px rgba(17, 24, 39, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, select, textarea {
+      font-family: inherit;
+      font-size: 13.5px;
+      color: var(--ink);
+    }
+
+    /* App Shell */
+    .shell {
+      display: grid;
+      grid-template-columns: 236px minmax(0, 1fr);
+      min-height: 100vh;
+    }
+
+    .sidebar {
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      padding: 20px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 4px 8px;
+    }
+    .brand-mark {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      background: var(--accent);
+      color: #FFF;
+      font-weight: 700;
+      font-size: 15px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .brand-title { font-weight: 700; font-size: 15px; letter-spacing: -0.01em; }
+    .brand-sub { font-size: 12px; color: var(--muted); }
+
+    .nav {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .nav-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+      padding: 9px 12px;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--ink-2);
+      font-weight: 500;
+      text-align: left;
+      cursor: pointer;
+      transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+    .nav-btn:hover {
+      background: var(--surface-subtle);
+      color: var(--ink);
+    }
+    .nav-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent-ink);
+      border-color: var(--accent-border);
+      font-weight: 600;
+    }
+    .nav-btn:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+    .nav-count {
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--bg);
+      color: var(--muted);
+    }
+    .nav-btn.active .nav-count {
+      background: #FFF;
+      color: var(--accent-ink);
+    }
+
+    .sidebar-footer {
+      margin-top: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+    .sys-card {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12.5px;
+    }
+    .sys-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .sys-label { color: var(--muted); }
+    .sys-val { font-weight: 600; color: var(--ink); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 120px; }
+
+    .status-dot {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .status-dot::before {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--muted);
+      flex-shrink: 0;
+    }
+    .status-dot.ok { color: var(--accent-ink); }
+    .status-dot.ok::before { background: #10B981; }
+    .status-dot.warn { color: var(--warn-ink); }
+    .status-dot.warn::before { background: #F59E0B; }
+    .status-dot.err { color: var(--danger); }
+    .status-dot.err::before { background: var(--danger); }
+
+    .desk-link {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink-2);
+      text-decoration: none;
+      font-size: 12.5px;
+      font-weight: 600;
+      transition: background-color 120ms ease, border-color 120ms ease;
+    }
+    .desk-link:hover {
+      background: var(--surface-subtle);
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    /* Main Content */
+    .main {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .topbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .topbar-left h1 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .topbar-left p {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    /* Segmented Control */
+    .segmented {
+      display: inline-flex;
+      padding: 3px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      gap: 2px;
+    }
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 5px 12px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+      white-space: nowrap;
+    }
+    .seg-btn:hover:not(.active):not(:disabled) { color: var(--ink); }
+    .seg-btn.active {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: var(--shadow-sm);
+    }
+    .seg-btn.active[data-mode="auto"] { color: var(--accent-ink); }
+    .seg-btn.active[data-mode="draft"] { color: var(--warn-ink); }
+    .seg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 13px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink-2);
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+      transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) {
+      background: var(--surface-subtle);
+      border-color: #9CA3AF;
+      color: var(--ink);
+    }
+    .btn:active:not(:disabled) { background: #F3F4F6; }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #FFF;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+      color: #FFF;
+    }
+    .btn-primary:active:not(:disabled) { background: #0B4F4A; }
+
+    .btn-danger-ghost {
+      border-color: transparent;
+      background: transparent;
+      color: var(--muted);
+    }
+    .btn-danger-ghost:hover:not(:disabled) {
+      background: var(--danger-soft);
+      border-color: var(--danger-border);
+      color: var(--danger);
+    }
+    .btn-danger-solid {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #FFF;
+    }
+    .btn-danger-solid:hover:not(:disabled) {
+      background: #B91C1C;
+      border-color: #B91C1C;
+      color: #FFF;
+    }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+
+    /* Spinner */
+    .spin {
+      width: 12px;
+      height: 12px;
+      border: 2px solid currentColor;
+      border-right-color: transparent;
+      border-radius: 50%;
+      display: inline-block;
+      animation: rot 0.65s linear infinite;
+    }
+    @keyframes rot { to { transform: rotate(360deg); } }
+
+    /* Content Container */
+    .content {
+      padding: 24px 28px 56px;
+      max-width: 1100px;
+      width: 100%;
+    }
+    .view { display: none; }
+    .view.active { display: block; }
+
+    /* Cards & Sections */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow-sm);
+    }
+    .card-hd {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .card-title { font-size: 14.5px; font-weight: 700; margin: 0; }
+    .card-desc { font-size: 12.5px; color: var(--muted); margin: 2px 0 0; }
+    .card-bd { padding: 16px 18px; }
+
+    .stack { display: flex; flex-direction: column; gap: 16px; }
+
+    /* Inputs */
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-2);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .hint { font-size: 11.5px; color: var(--muted); font-weight: 400; }
+    .input, .select, .textarea {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      color: var(--ink);
+      transition: border-color 120ms ease, box-shadow 120ms ease;
+    }
+    .input:focus, .select:focus, .textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.12);
+    }
+
+    /* Quick Settings Grid */
+    .settings-grid {
+      display: grid;
+      grid-template-columns: 1.2fr 1.2fr auto;
+      gap: 14px;
+      align-items: end;
+    }
+
+    /* Whitelist Rows */
+    .wl-list { display: flex; flex-direction: column; }
+    .wl-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 16px;
+      align-items: center;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      transition: background-color 120ms ease, opacity 120ms ease;
+    }
+    .wl-row:last-child { border-bottom: none; }
+    .wl-row:hover { background: var(--surface-subtle); }
+    .wl-row.disabled { opacity: 0.58; }
+
+    .wl-main { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
+    .wl-avatar {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      display: grid;
+      place-items: center;
+      font-size: 12.5px;
+      font-weight: 700;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+    .wl-avatar.owner { background: var(--accent-soft); color: var(--accent-ink); border: 1px solid var(--accent-border); }
+    .wl-avatar.user { background: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE; }
+    .wl-avatar.group { background: #F5F3FF; color: #6D28D9; border: 1px solid #DDD6FE; }
+
+    .wl-info { min-width: 0; }
+    .wl-name-line {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .wl-name { font-weight: 600; font-size: 14.5px; color: var(--ink); }
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      background: var(--bg);
+      color: var(--ink-2);
+      border: 1px solid var(--border);
+    }
+    .tag.accent { background: var(--accent-soft); color: var(--accent-ink); border-color: var(--accent-border); }
+    .tag.warn { background: var(--warn-bg); color: var(--warn-ink); border-color: var(--warn-border); }
+    .wl-meta {
+      margin-top: 4px;
+      font-size: 12.5px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .wl-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+
+    /* Toggle Switch */
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 36px;
+      height: 20px;
+      flex-shrink: 0;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute;
+      inset: 0;
+      background: #D1D5DB;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background-color 140ms ease;
+    }
+    .slider::before {
+      content: "";
+      position: absolute;
+      width: 14px;
+      height: 14px;
+      left: 3px;
+      top: 3px;
+      background: #FFF;
+      border-radius: 50%;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+      transition: transform 140ms ease;
+    }
+    .switch input:checked + .slider { background: var(--accent); }
+    .switch input:checked + .slider::before { transform: translateX(16px); }
+    .switch input:focus-visible + .slider { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    /* Neon Tier Strip */
+    .tier-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .tier-item {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+    }
+    .tier-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .tier-badge {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--accent-ink);
+      background: var(--accent-soft);
+      padding: 1px 6px;
+      border-radius: 5px;
+    }
+    .tier-desc { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+    /* Model Cards */
+    .model-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .m-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: border-color 140ms ease, box-shadow 140ms ease;
+    }
+    .m-card.active {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.14), var(--shadow-sm);
+    }
+    .m-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .m-title { font-size: 15px; font-weight: 700; color: var(--ink); }
+    .m-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .m-msg {
+      font-size: 12.5px;
+      color: var(--ink-2);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+      word-break: break-word;
+    }
+    .m-msg.err { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger); }
+    .m-form {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .m-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding-top: 4px;
+    }
+    .oauth-panel {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      padding: 12px;
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 12.5px;
+    }
+    .oauth-panel.open { display: flex; }
+    .oauth-panel a { color: var(--accent); word-break: break-all; font-weight: 600; }
+    .oauth-output {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      white-space: pre-wrap;
+      word-break: break-all;
+      max-height: 150px;
+      overflow-y: auto;
+    }
+
+    details.more-models {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 18px;
+    }
+    details.more-models summary {
+      cursor: pointer;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink-2);
+      user-select: none;
+    }
+    details.more-models[open] summary { margin-bottom: 14px; }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(17, 24, 39, 0.42);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 60;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-md);
+      width: 100%;
+      max-width: 520px;
+      overflow: hidden;
+    }
+    .modal-hd {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .modal-hd h2 { margin: 0; font-size: 16px; font-weight: 700; }
+    .modal-bd {
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .modal-ft {
+      padding: 12px 20px;
+      background: var(--surface-subtle);
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .form-2col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+
+    /* Sandbox Chat */
+    .chat-box {
+      min-height: 260px;
+      max-height: 440px;
+      overflow-y: auto;
+      padding: 16px;
+      background: var(--surface-subtle);
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .bubble-row { display: flex; flex-direction: column; gap: 4px; max-width: 82%; }
+    .bubble-row.me { align-self: flex-end; align-items: flex-end; }
+    .bubble-row.bot { align-self: flex-start; align-items: flex-start; }
+    .bubble {
+      padding: 9px 13px;
+      border-radius: 12px;
+      font-size: 13.5px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .bubble-row.me .bubble { background: var(--accent); color: #FFF; border-bottom-right-radius: 4px; }
+    .bubble-row.bot .bubble { background: var(--surface); border: 1px solid var(--border); color: var(--ink); border-bottom-left-radius: 4px; }
+    .bubble-row.err .bubble { background: var(--danger-soft); border: 1px solid var(--danger-border); color: var(--danger); }
+    .bubble-meta { font-size: 11.5px; color: var(--muted); }
+
+    /* Trace & Live Logs Panel */
+    .log-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .log-filters {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .trace-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .trace-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow-sm);
+      overflow: hidden;
+    }
+    .trace-card.has-err { border-color: var(--danger-border); }
+    .trace-hd {
+      padding: 11px 16px;
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .trace-hd-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 13px;
+    }
+    .trace-id {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11.5px;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 1px 6px;
+      border-radius: 5px;
+    }
+    .trace-steps {
+      padding: 10px 16px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .t-step {
+      display: grid;
+      grid-template-columns: 74px 92px minmax(0, 1fr);
+      gap: 10px;
+      align-items: start;
+      font-size: 12.5px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      background: var(--surface-subtle);
+      border-left: 3px solid var(--border-strong);
+    }
+    .t-step.info { border-left-color: #10B981; }
+    .t-step.warn { border-left-color: #F59E0B; background: var(--warn-bg); }
+    .t-step.error { border-left-color: var(--danger); background: var(--danger-soft); }
+    .t-time {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11.5px;
+      color: var(--muted);
+      padding-top: 1px;
+    }
+    .t-stage {
+      font-weight: 700;
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+    .t-step.error .t-stage { color: var(--danger); }
+    .t-step.warn .t-stage { color: var(--warn-ink); }
+    .t-msg {
+      color: var(--ink);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .t-meta {
+      margin-top: 4px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .t-meta summary { cursor: pointer; user-select: none; color: var(--muted); }
+    .t-meta pre {
+      margin: 4px 0 0;
+      padding: 6px 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      white-space: pre-wrap;
+      word-break: break-all;
+      color: var(--ink-2);
+    }
+
+    .raw-log-table {
+      display: flex;
+      flex-direction: column;
+    }
+    .raw-row {
+      display: grid;
+      grid-template-columns: 74px 72px 110px minmax(0, 1fr);
+      gap: 10px;
+      align-items: start;
+      padding: 9px 16px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12.5px;
+    }
+    .raw-row:last-child { border-bottom: none; }
+    .raw-row.warn { background: var(--warn-bg); }
+    .raw-row.error { background: var(--danger-soft); }
+
+    /* Toast */
+    .toast-wrap {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 90;
+      pointer-events: none;
+    }
+    .toast {
+      background: #1F2937;
+      color: #FFF;
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      box-shadow: var(--shadow-md);
+      max-width: 380px;
+      pointer-events: auto;
+    }
+    .toast.err { background: #991B1B; }
+    .toast.ok { background: #065F46; }
+
+    .empty-state {
+      padding: 36px 20px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13.5px;
+    }
+
+    @media (max-width: 960px) {
+      .shell { grid-template-columns: 1fr; }
+      .sidebar { height: auto; position: static; border-right: none; border-bottom: 1px solid var(--border); padding: 14px 16px; }
+      .nav { flex-direction: row; overflow-x: auto; }
+      .nav-btn { width: auto; flex-shrink: 0; }
+      .sidebar-footer { display: none; }
+      .content { padding: 16px; }
+      .topbar { padding: 12px 16px; }
+      .settings-grid, .model-grid, .tier-strip, .form-2col { grid-template-columns: 1fr; }
+      .wl-row { grid-template-columns: 1fr; }
+      .wl-controls { justify-content: flex-start; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <!-- Left Navigation -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">M</div>
+        <div>
+          <div class="brand-title">Mochi Agent OS</div>
+          <div class="brand-sub">个人智能体控制中心</div>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="主导航">
+        <button type="button" class="nav-btn active" data-view="whitelist">
+          <span>白名单与微信</span>
+          <span class="nav-count" id="navWlCount">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="models">
+          <span>模型与混合路由</span>
+          <span class="nav-count" id="navModelTag">-</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="logs">
+          <span>实时监控日志</span>
+          <span class="nav-count" id="navLogCount">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="sandbox">
+          <span>实时技能试聊</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sys-card">
+          <div class="sys-row">
+            <span class="sys-label">微信驱动</span>
+            <span class="status-dot" id="sideWxStatus">检查中</span>
+          </div>
+          <div class="sys-row">
+            <span class="sys-label">当前激活</span>
+            <span class="sys-val" id="sideActiveModel">-</span>
+          </div>
+          <div class="sys-row">
+            <span class="sys-label">当前窗口</span>
+            <span class="sys-val" id="sideActiveChat">-</span>
+          </div>
+        </div>
+        <a class="desk-link" href="http://127.0.0.1:18767/" target="_blank" rel="noopener">
+          打开微信沙箱桌面 (18767) ↗
+        </a>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="pageTitle">白名单与微信接管</h1>
+          <p id="pageSub">仅处理白名单内会话；所有回复强制依据 Skill 并由模型按难度实时生成</p>
+        </div>
+        <div class="topbar-right">
+          <div class="segmented" role="group" aria-label="全局发送总闸" id="globalModeGroup">
+            <button type="button" class="seg-btn" data-mode="auto">自动回复</button>
+            <button type="button" class="seg-btn" data-mode="draft">草稿模式</button>
+            <button type="button" class="seg-btn" data-mode="observe">仅观察</button>
+          </div>
+          <button type="button" class="btn" id="btnTopRefresh">刷新状态</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- View 1: Whitelist & WeChat -->
+        <section class="view active" id="view-whitelist">
+          <div class="stack">
+            <div class="card">
+              <div class="card-hd">
+                <div>
+                  <h2 class="card-title">基础接管规则</h2>
+                  <p class="card-desc">配置你在微信里的昵称（群聊被 @我 时自动匹配）及全渠道默认回复技能</p>
+                </div>
+                <span class="status-dot" id="wlDriverStatus">微信状态加载中</span>
+              </div>
+              <div class="card-bd">
+                <div class="settings-grid">
+                  <div class="field">
+                    <label for="inputSelfName">我的微信昵称 <span class="hint">群聊自动匹配 @此昵称</span></label>
+                    <input class="input" id="inputSelfName" type="text" placeholder="例如：Mochi 或 你的微信名" />
+                  </div>
+                  <div class="field">
+                    <label for="selectDefaultSkill">默认回复技能 <span class="hint">所有回复必须遵循该 Skill</span></label>
+                    <select class="select" id="selectDefaultSkill"></select>
+                  </div>
+                  <button type="button" class="btn btn-primary" id="btnSaveSettings">保存规则</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-hd">
+                <div>
+                  <h2 class="card-title">白名单会话列表</h2>
+                  <p class="card-desc">未在列表中的私聊、群聊与服务号一律忽略不点击、不回复、不消耗 Token</p>
+                </div>
+                <button type="button" class="btn btn-primary" id="btnOpenAddModal">+ 添加白名单</button>
+              </div>
+              <div class="wl-list" id="whitelistContainer">
+                <div class="empty-state">加载白名单中...</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 2: Models & Neon Routing -->
+        <section class="view" id="view-models">
+          <div class="stack">
+            <div class="card">
+              <div class="card-hd">
+                <div>
+                  <h2 class="card-title">Gemini Helium + Neon 四档混合路由（支持自省升档）</h2>
+                  <p class="card-desc">80% 日常聊天走轻量高效的 Helium（4~8 轮记忆），仅真难题或轻量模型自省申请升档时才切换旗舰 Neon</p>
+                </div>
+                <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;font-size:13px;">
+                  <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:500;">
+                    <input type="checkbox" id="optAutoTag" /> 联动 AI 标签
+                  </label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:500;">
+                    <input type="checkbox" id="optTiered" /> 开启四档混合路由
+                  </label>
+                </div>
+              </div>
+              <div class="card-bd">
+                <div class="tier-strip">
+                  <div class="tier-item">
+                    <div class="tier-head"><span>T1 轻聊</span><span class="tier-badge">helium-low</span></div>
+                    <div class="tier-desc">4轮记忆 · 寒暄/短句/日常状态（≤24字）</div>
+                  </div>
+                  <div class="tier-item">
+                    <div class="tier-head"><span>T2 常规</span><span class="tier-badge">helium-medium</span></div>
+                    <div class="tier-desc">8轮记忆 · 日常私聊、群聊吹水、普通提问</div>
+                  </div>
+                  <div class="tier-item">
+                    <div class="tier-head"><span>T3 复杂</span><span class="tier-badge">neon-medium</span></div>
+                    <div class="tier-desc">12轮记忆 · 技术排查、图文、或 Helium 自省升档</div>
+                  </div>
+                  <div class="tier-item">
+                    <div class="tier-head"><span>T4 深度</span><span class="tier-badge">neon-high</span></div>
+                    <div class="tier-desc">12轮记忆 · 系统架构设计、深度复盘、超长方案</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="model-grid" id="primaryModelsGrid"></div>
+
+            <details class="more-models">
+              <summary>其他备用模型槽位（Gemini API Key / OpenAI 兼容 / Anthropic）</summary>
+              <div class="model-grid" id="extraModelsGrid"></div>
+            </details>
+          </div>
+        </section>
+
+        <!-- View 3: Live Pipeline Trace & Logs -->
+        <section class="view" id="view-logs">
+          <div class="stack">
+            <div class="card">
+              <div class="card-bd">
+                <div class="log-toolbar">
+                  <div class="log-filters">
+                    <div class="segmented" id="logModeGroup">
+                      <button type="button" class="seg-btn active" data-val="trace">链路追踪视图</button>
+                      <button type="button" class="seg-btn" data-val="raw">原始事件流</button>
+                    </div>
+                    <div class="segmented" id="logLevelGroup">
+                      <button type="button" class="seg-btn active" data-val="">全部</button>
+                      <button type="button" class="seg-btn" data-val="issues">仅告警/错误</button>
+                    </div>
+                    <select class="select" id="logTargetFilter" style="width:160px;padding:6px 10px;"></select>
+                  </div>
+                  <div class="log-filters">
+                    <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;cursor:pointer;">
+                      <span class="switch">
+                        <input type="checkbox" id="logAutoFollow" checked />
+                        <span class="slider"></span>
+                      </span>
+                      <span>2秒实时追踪</span>
+                    </label>
+                    <button type="button" class="btn btn-sm" id="btnCopyLogs">复制诊断日志</button>
+                    <button type="button" class="btn btn-sm btn-danger-ghost" id="btnClearLogs">清空日志</button>
+                  </div>
+                </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:10px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--text-muted);">
+                  <span class="status-dot" id="logLiveProbe">微信实时监听状态同步中...</span>
+                  <span id="logLiveMeta" style="font-family:var(--mono);font-size:11.5px;"></span>
+                </div>
+              </div>
+            </div>
+
+            <div id="logTraceWrap" class="trace-list">
+              <div class="card"><div class="empty-state">加载实时链路日志中...</div></div>
+            </div>
+            <div id="logRawWrap" class="card" style="display:none;">
+              <div class="raw-log-table" id="logRawTable"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 4: Live Skill Sandbox -->
+        <section class="view" id="view-sandbox">
+          <div class="card">
+            <div class="card-hd">
+              <div>
+                <h2 class="card-title">【Mochi Agent】实时技能试聊沙箱</h2>
+                <p class="card-desc">不触发微信客户端，直接验证回复头部格式、Helium+Neon 混合路由与 Skill 实时回复</p>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <select class="select" id="sbTargetSelect" style="width:180px;"></select>
+                <button type="button" class="btn btn-sm" id="btnSbClear">清空记录</button>
+              </div>
+            </div>
+            <div class="card-bd stack">
+              <div class="chat-box" id="sbMessages">
+                <div class="empty-state" id="sbEmpty">在下方输入一句消息（如“早安”或“帮我设计一个微内核架构”），测试不同 Neon 难度实时回复。</div>
+              </div>
+              <form id="sbForm" style="display:flex;gap:8px;">
+                <input class="input" id="sbInput" type="text" placeholder="输入测试消息，按回车发送..." autocomplete="off" />
+                <button type="submit" class="btn btn-primary" id="btnSbSend">实时生成</button>
+              </form>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Add / Edit Whitelist Modal -->
+  <div class="modal-backdrop" id="wlModal" role="dialog" aria-modal="true" aria-labelledby="wlModalTitle">
+    <div class="modal">
+      <div class="modal-hd">
+        <h2 id="wlModalTitle">添加白名单会话</h2>
+        <button type="button" class="btn btn-sm" id="btnCloseModal">关闭</button>
+      </div>
+      <form id="wlForm">
+        <div class="modal-bd">
+          <div class="field">
+            <label for="mName">微信会话名称 <span class="hint">与微信聊天顶部显示的备注或群名一致</span></label>
+            <input class="input" id="mName" type="text" required placeholder="例如：张三 或 研发交流群" />
+          </div>
+
+          <div class="form-2col">
+            <div class="field">
+              <label>会话类型</label>
+              <div class="segmented" id="mTypeGroup" style="width:100%;">
+                <button type="button" class="seg-btn active" data-val="user" style="flex:1;">私聊好友</button>
+                <button type="button" class="seg-btn" data-val="group" style="flex:1;">微信群聊</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>回复方式</label>
+              <div class="segmented" id="mReplyGroup" style="width:100%;">
+                <button type="button" class="seg-btn active" data-val="auto" style="flex:1;">自动回复</button>
+                <button type="button" class="seg-btn" data-val="draft" style="flex:1;">仅存草稿</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-2col">
+            <div class="field">
+              <label>触发条件</label>
+              <div class="segmented" id="mTriggerGroup" style="width:100%;">
+                <button type="button" class="seg-btn active" data-val="all" style="flex:1;">全部消息</button>
+                <button type="button" class="seg-btn" data-val="keyword" style="flex:1;">仅 @我 / 关键词</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="mCooldown">冷却间隔（秒）</label>
+              <input class="input" id="mCooldown" type="number" min="1" max="300" value="8" />
+            </div>
+          </div>
+
+          <div class="field" id="mTriggersWrap">
+            <label for="mTriggers">触发关键词 <span class="hint">逗号分隔，留空自动带入 @我的微信昵称 和 @Mochi</span></label>
+            <input class="input" id="mTriggers" type="text" placeholder="@Mochi, Mochi" />
+          </div>
+
+          <div class="form-2col">
+            <div class="field">
+              <label for="mSkill">专属技能（可选）</label>
+              <select class="select" id="mSkill"></select>
+            </div>
+            <div class="field">
+              <label for="mModelPolicy">模型路由策略</label>
+              <select class="select" id="mModelPolicy">
+                <option value="balanced">智能混用（Helium + Neon）</option>
+                <option value="economy">经济轻聊（仅用 Helium）</option>
+                <option value="flagship">旗舰优先（Neon 起步）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-2col">
+            <div class="field">
+              <label for="mMemes">配图表情包</label>
+              <select class="select" id="mMemes">
+                <option value="true">开启表情包配图</option>
+                <option value="false">仅发文字</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="mNote">关系/群聊背景备注</label>
+              <input class="input" id="mNote" type="text" placeholder="例如：熟人朋友，说话轻松自然即可" />
+            </div>
+          </div>
+        </div>
+        <div class="modal-ft">
+          <button type="button" class="btn" id="btnCancelModal">取消</button>
+          <button type="submit" class="btn btn-primary" id="btnSubmitModal">保存白名单</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast-wrap" id="toastWrap"></div>
+
+  <script>
+    const App = {
+      view: 'whitelist',
+      globalMode: 'draft',
+      selfWechatName: '',
+      defaultSkill: 'wechat-auto-reply',
+      ownerChannels: ['文件传输助手'],
+      targets: [],
+      skills: [],
+      drivers: {},
+      modelsData: null,
+      modelsSeq: 0,
+      wlSeq: 0,
+      editingName: null,
+      modalState: { chat_type: 'user', reply_mode: 'auto', trigger_mode: 'all' },
+      deleteConfirmName: null,
+      logs: [],
+      logLatestId: 0,
+      logViewMode: 'trace',
+      logLevelFilter: '',
+      logTargetFilter: '',
+      logAutoFollow: true,
+      logsSeq: 0,
+    };
+
+    const SAFE_REPLY_SKILLS = ['wechat-auto-reply', 'humanizer-zh'];
+
+    function toast(msg, kind = 'info') {
+      const wrap = document.getElementById('toastWrap');
+      const el = document.createElement('div');
+      el.className = `toast ${kind === 'err' ? 'err' : kind === 'ok' ? 'ok' : ''}`;
+      el.textContent = msg;
+      wrap.appendChild(el);
+      setTimeout(() => el.remove(), 3200);
+    }
+
+    function esc(s) {
+      return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, {
+        headers: { 'Content-Type': 'application/json' },
+        ...opts,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      return data;
+    }
+
+    /* ---------------- Navigation ---------------- */
+    const VIEW_META = {
+      whitelist: ['白名单与微信接管', '仅处理白名单内会话；所有回复强制依据 Skill 并由模型按难度实时生成'],
+      models: ['模型与混合路由', 'Helium 轻快主力 + Neon 难题兜底，支持自省升档与无锁热切换'],
+      logs: ['实时监控日志', '全链路追踪：检测新消息 → 白名单与触发 → Skill 与 Neon 定级 → 实时生成 → 人设质检 → 核验发送'],
+      sandbox: ['实时技能试聊', '不操作微信窗口，直接验证当前模型、难度路由与 Skill 回复质量'],
+    };
+
+    function switchView(next) {
+      App.view = next;
+      document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.view === next));
+      document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === `view-${next}`));
+      document.getElementById('pageTitle').textContent = VIEW_META[next][0];
+      document.getElementById('pageSub').textContent = VIEW_META[next][1];
+      if (next === 'models' && !App.modelsData) {
+        loadModels(false);
+      }
+      if (next === 'logs') {
+        renderLogs();
+        loadLogs(App.logs.length > 0);
+      }
+    }
+
+    document.querySelectorAll('.nav-btn').forEach(b => {
+      b.addEventListener('click', () => switchView(b.dataset.view));
+    });
+
+    /* ---------------- Global Mode Segmented Control (Optimistic) ---------------- */
+    function renderGlobalMode(mode) {
+      document.querySelectorAll('#globalModeGroup .seg-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.mode === mode);
+      });
+    }
+
+    document.querySelectorAll('#globalModeGroup .seg-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const nextMode = btn.dataset.mode;
+        if (nextMode === App.globalMode) return;
+        const prevMode = App.globalMode;
+        App.globalMode = nextMode;
+        renderGlobalMode(nextMode);
+        try {
+          await api('/api/whitelist/settings', {
+            method: 'PUT',
+            body: JSON.stringify({ global_mode: nextMode }),
+          });
+          const label = { auto: '已开启外部白名单自动回复', draft: '已切换为草稿模式（仅记录不发送）', observe: '已切换为仅观察模式' }[nextMode];
+          toast(label, 'ok');
+        } catch (err) {
+          App.globalMode = prevMode;
+          renderGlobalMode(prevMode);
+          toast(`切换失败：${err.message}`, 'err');
+        }
+      });
+    });
+
+    /* ---------------- Sidebar & Driver Status ---------------- */
+    function renderDriverStatus() {
+      const wx = App.drivers.wechat;
+      const sideEl = document.getElementById('sideWxStatus');
+      const wlEl = document.getElementById('wlDriverStatus');
+      const chatEl = document.getElementById('sideActiveChat');
+
+      const map = {
+        ready: ['在线就绪', 'ok'],
+        login_required: ['等待扫码登录', 'warn'],
+        not_running: ['微信未启动', 'err'],
+        error: ['驱动异常', 'err'],
+      };
+      const [label, cls] = map[wx && wx.status] || ['检查中', ''];
+      sideEl.className = `status-dot ${cls}`;
+      sideEl.textContent = label;
+      wlEl.className = `status-dot ${cls}`;
+      wlEl.textContent = wx && wx.detail ? `${label} · ${wx.detail}` : label;
+      chatEl.textContent = (wx && wx.active_thread) ? wx.active_thread : '未打开';
+      chatEl.title = (wx && wx.active_thread) || '';
+
+      const logProbe = document.getElementById('logLiveProbe');
+      const logMeta = document.getElementById('logLiveMeta');
+      if (logProbe) {
+        logProbe.className = `status-dot ${cls}`;
+        logProbe.textContent = wx && wx.detail
+          ? `微信监听：${label} · ${wx.detail}`
+          : `微信监听：${label}`;
+      }
+      if (logMeta && wx) {
+        const winName = wx.active_thread || '未打开';
+        const checked = wx.checked_at ? shortTime(wx.checked_at) : '--:--:--';
+        logMeta.textContent = `当前窗口：${winName} · 最近心跳：${checked}`;
+      }
+    }
+
+    /* ---------------- Whitelist Data & Incremental Rendering ---------------- */
+    function populateSkillSelects() {
+      const safeSkills = App.skills.filter(s => SAFE_REPLY_SKILLS.includes(s.name));
+      const list = safeSkills.length ? safeSkills : [{ name: App.defaultSkill || 'wechat-auto-reply' }];
+
+      const defSel = document.getElementById('selectDefaultSkill');
+      defSel.innerHTML = list.map(s => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join('');
+      defSel.value = App.defaultSkill;
+
+      const mSel = document.getElementById('mSkill');
+      mSel.innerHTML = `<option value="">跟随全局默认 (${esc(App.defaultSkill)})</option>` +
+        list.map(s => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join('');
+    }
+
+    function populateSandboxTargets() {
+      const sel = document.getElementById('sbTargetSelect');
+      const cur = sel.value;
+      const opts = App.targets.map(t => `<option value="${esc(t.name)}" data-type="${esc(t.chat_type)}">${esc(t.name)} (${t.chat_type === 'group' ? '群' : '私聊'})</option>`);
+      sel.innerHTML = opts.join('') || '<option value="文件传输助手" data-type="user">文件传输助手</option>';
+      if (cur && App.targets.some(t => t.name === cur)) sel.value = cur;
+
+      const lf = document.getElementById('logTargetFilter');
+      if (lf) {
+        const prev = lf.value;
+        lf.innerHTML = '<option value="">全部会话</option>' +
+          App.targets.map(t => `<option value="${esc(t.name)}">${esc(t.name)}</option>`).join('');
+        if (prev && App.targets.some(t => t.name === prev)) lf.value = prev;
+      }
+    }
+
+    function renderWhitelist() {
+      const container = document.getElementById('whitelistContainer');
+      const enabledCount = App.targets.filter(t => t.enabled).length;
+      document.getElementById('navWlCount').textContent = `${enabledCount}/${App.targets.length}`;
+
+      if (!App.targets.length) {
+        container.innerHTML = '<div class="empty-state">白名单为空，点击右上角「+ 添加白名单」添加需要接管的好友或群聊。</div>';
+        return;
+      }
+
+      container.innerHTML = '';
+      App.targets.forEach(t => {
+        const isOwner = App.ownerChannels.includes(t.name);
+        const row = document.createElement('div');
+        row.className = `wl-row ${t.enabled ? '' : 'disabled'}`;
+        row.dataset.name = t.name;
+
+        const avatarCls = isOwner ? 'owner' : (t.chat_type === 'group' ? 'group' : 'user');
+        const avatarText = isOwner ? '主' : (t.chat_type === 'group' ? '群' : '私');
+        const triggersText = t.trigger_mode === 'all'
+          ? '收到消息即回复'
+          : `触发词：${(t.triggers && t.triggers.length ? t.triggers.join('、') : '@我')}${App.selfWechatName && t.chat_type === 'group' ? `（自动含 @${App.selfWechatName}）` : ''}`;
+
+        const policyLabel = { economy: '经济轻聊', flagship: '旗舰优先' }[t.model_policy] || 'Helium+Neon';
+        row.innerHTML = `
+          <div class="wl-main">
+            <div class="wl-avatar ${avatarCls}">${avatarText}</div>
+            <div class="wl-info">
+              <div class="wl-name-line">
+                <span class="wl-name">${esc(t.name)}</span>
+                ${isOwner ? '<span class="tag accent">主人控制台</span>' : ''}
+                <span class="tag">${t.chat_type === 'group' ? '微信群聊' : '私聊好友'}</span>
+                <span class="tag">策略: ${esc(policyLabel)}</span>
+                <span class="tag">技能: ${esc(t.skill_name || App.defaultSkill)}</span>
+              </div>
+              <div class="wl-meta">
+                <span>${esc(triggersText)}</span>
+                <span>冷却 ${Number(t.cooldown_seconds || 8)}s</span>
+                ${t.custom_note ? `<span>备注：${esc(t.custom_note)}</span>` : ''}
+              </div>
+            </div>
+          </div>
+          <div class="wl-controls">
+            <div class="segmented" data-act="reply-seg">
+              <button type="button" class="seg-btn ${t.reply_mode === 'auto' ? 'active' : ''}" data-val="auto">自动</button>
+              <button type="button" class="seg-btn ${t.reply_mode !== 'auto' ? 'active' : ''}" data-val="draft">草稿</button>
+            </div>
+            <div class="segmented" data-act="trigger-seg">
+              <button type="button" class="seg-btn ${t.trigger_mode === 'all' ? 'active' : ''}" data-val="all">全回</button>
+              <button type="button" class="seg-btn ${t.trigger_mode !== 'all' ? 'active' : ''}" data-val="keyword">仅@我</button>
+            </div>
+            <label class="switch" title="${t.enabled ? '已启用' : '已停用'}">
+              <input type="checkbox" data-act="toggle-enabled" ${t.enabled ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
+            <button type="button" class="btn btn-sm" data-act="edit">编辑</button>
+            ${isOwner ? '' : `<button type="button" class="btn btn-sm btn-danger-ghost" data-act="delete">移除</button>`}
+          </div>
+        `;
+
+        // In-place optimistic updates (ZERO full list flicker)
+        row.querySelectorAll('[data-act="reply-seg"] .seg-btn').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            const val = btn.dataset.val;
+            if (t.reply_mode === val) return;
+            const prev = t.reply_mode;
+            t.reply_mode = val;
+            row.querySelectorAll('[data-act="reply-seg"] .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === val));
+            try {
+              await api(`/api/whitelist/targets/${encodeURIComponent(t.name)}`, {
+                method: 'PATCH',
+                body: JSON.stringify({ reply_mode: val }),
+              });
+              toast(`${t.name} 已设为${val === 'auto' ? '自动回复' : '仅存草稿'}`, 'ok');
+            } catch (err) {
+              t.reply_mode = prev;
+              row.querySelectorAll('[data-act="reply-seg"] .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === prev));
+              toast(`更新失败：${err.message}`, 'err');
+            }
+          });
+        });
+
+        row.querySelectorAll('[data-act="trigger-seg"] .seg-btn').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            const val = btn.dataset.val;
+            if (t.trigger_mode === val) return;
+            const prev = t.trigger_mode;
+            t.trigger_mode = val;
+            row.querySelectorAll('[data-act="trigger-seg"] .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === val));
+            try {
+              await api(`/api/whitelist/targets/${encodeURIComponent(t.name)}`, {
+                method: 'PATCH',
+                body: JSON.stringify({ trigger_mode: val }),
+              });
+              toast(`${t.name} 触发方式已更新为「${val === 'all' ? '全部消息' : '仅 @我 / 关键词'}」`, 'ok');
+              renderWhitelist();
+            } catch (err) {
+              t.trigger_mode = prev;
+              renderWhitelist();
+              toast(`更新失败：${err.message}`, 'err');
+            }
+          });
+        });
+
+        const chk = row.querySelector('[data-act="toggle-enabled"]');
+        chk.addEventListener('change', async () => {
+          const val = chk.checked;
+          t.enabled = val;
+          row.classList.toggle('disabled', !val);
+          document.getElementById('navWlCount').textContent = `${App.targets.filter(x => x.enabled).length}/${App.targets.length}`;
+          try {
+            await api(`/api/whitelist/targets/${encodeURIComponent(t.name)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ enabled: val }),
+            });
+            toast(`${t.name} 已${val ? '启用' : '停用'}`, 'ok');
+          } catch (err) {
+            t.enabled = !val;
+            chk.checked = !val;
+            row.classList.toggle('disabled', val);
+            toast(`更新失败：${err.message}`, 'err');
+          }
+        });
+
+        row.querySelector('[data-act="edit"]').addEventListener('click', () => openModal(t));
+
+        const delBtn = row.querySelector('[data-act="delete"]');
+        if (delBtn) {
+          delBtn.addEventListener('click', async () => {
+            if (delBtn.dataset.armed !== '1') {
+              delBtn.dataset.armed = '1';
+              delBtn.className = 'btn btn-sm btn-danger-solid';
+              delBtn.textContent = '确认移除';
+              setTimeout(() => {
+                if (delBtn.isConnected && delBtn.dataset.armed === '1') {
+                  delBtn.dataset.armed = '0';
+                  delBtn.className = 'btn btn-sm btn-danger-ghost';
+                  delBtn.textContent = '移除';
+                }
+              }, 3500);
+              return;
+            }
+            delBtn.disabled = true;
+            try {
+              const res = await api(`/api/whitelist/targets/${encodeURIComponent(t.name)}`, { method: 'DELETE' });
+              App.targets = res.targets || App.targets.filter(x => x.name !== t.name);
+              renderWhitelist();
+              populateSandboxTargets();
+              toast(`已将「${t.name}」移出白名单`, 'ok');
+            } catch (err) {
+              delBtn.disabled = false;
+              toast(`移除失败：${err.message}`, 'err');
+            }
+          });
+        }
+
+        container.appendChild(row);
+      });
+    }
+
+    async function loadWhitelist() {
+      const seq = ++App.wlSeq;
+      try {
+        const data = await api('/api/whitelist');
+        if (seq !== App.wlSeq) return;
+        App.globalMode = data.global_mode || 'draft';
+        App.selfWechatName = data.self_wechat_name || '';
+        App.defaultSkill = data.default_reply_skill || 'wechat-auto-reply';
+        App.ownerChannels = data.owner_channels || ['文件传输助手'];
+        App.targets = data.targets || [];
+        App.skills = data.skills || [];
+        App.drivers = data.drivers || {};
+
+        renderGlobalMode(App.globalMode);
+        document.getElementById('inputSelfName').value = App.selfWechatName;
+        populateSkillSelects();
+        populateSandboxTargets();
+        renderDriverStatus();
+        renderWhitelist();
+      } catch (err) {
+        toast(`加载白名单失败：${err.message}`, 'err');
+      }
+    }
+
+    document.getElementById('btnSaveSettings').addEventListener('click', async () => {
+      const btn = document.getElementById('btnSaveSettings');
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spin"></span>保存中';
+      try {
+        const selfName = document.getElementById('inputSelfName').value.trim();
+        const defSkill = document.getElementById('selectDefaultSkill').value;
+        await api('/api/whitelist/settings', {
+          method: 'PUT',
+          body: JSON.stringify({ self_wechat_name: selfName, default_reply_skill: defSkill }),
+        });
+        App.selfWechatName = selfName;
+        App.defaultSkill = defSkill;
+        renderWhitelist();
+        toast('基础接管规则已热生效', 'ok');
+      } catch (err) {
+        toast(`保存失败：${err.message}`, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '保存规则';
+      }
+    });
+
+    /* ---------------- Add / Edit Whitelist Modal ---------------- */
+    function syncModalSegments() {
+      document.querySelectorAll('#mTypeGroup .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === App.modalState.chat_type));
+      document.querySelectorAll('#mReplyGroup .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === App.modalState.reply_mode));
+      document.querySelectorAll('#mTriggerGroup .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === App.modalState.trigger_mode));
+      document.getElementById('mTriggersWrap').style.display = App.modalState.trigger_mode === 'keyword' ? 'flex' : 'none';
+    }
+
+    function openModal(target = null) {
+      App.editingName = target ? target.name : null;
+      document.getElementById('wlModalTitle').textContent = target ? `编辑白名单：${target.name}` : '添加白名单会话';
+      const nameInput = document.getElementById('mName');
+      nameInput.value = target ? target.name : '';
+      nameInput.disabled = Boolean(target);
+
+      App.modalState = {
+        chat_type: target ? target.chat_type : 'user',
+        reply_mode: target ? target.reply_mode : 'auto',
+        trigger_mode: target ? target.trigger_mode : 'all',
+      };
+      document.getElementById('mCooldown').value = target ? Number(target.cooldown_seconds || 8) : 8;
+      document.getElementById('mTriggers').value = target && target.triggers ? target.triggers.join(', ') : '';
+      document.getElementById('mSkill').value = target ? (target.skill_name || '') : '';
+      document.getElementById('mModelPolicy').value = target ? (target.model_policy || 'balanced') : 'balanced';
+      document.getElementById('mMemes').value = target ? String(target.enable_memes !== false) : 'true';
+      document.getElementById('mNote').value = target ? (target.custom_note || '') : '';
+      syncModalSegments();
+
+      document.getElementById('wlModal').classList.add('open');
+      setTimeout(() => (target ? document.getElementById('mNote') : nameInput).focus(), 30);
+    }
+
+    function closeModal() {
+      document.getElementById('wlModal').classList.remove('open');
+    }
+
+    document.getElementById('btnOpenAddModal').addEventListener('click', () => openModal(null));
+    document.getElementById('btnCloseModal').addEventListener('click', closeModal);
+    document.getElementById('btnCancelModal').addEventListener('click', closeModal);
+    document.getElementById('wlModal').addEventListener('click', (e) => {
+      if (e.target.id === 'wlModal') closeModal();
+    });
+
+    document.querySelectorAll('#mTypeGroup .seg-btn').forEach(b => {
+      b.addEventListener('click', () => {
+        App.modalState.chat_type = b.dataset.val;
+        // Smart default: group -> keyword (@me), user -> all
+        if (!App.editingName) {
+          App.modalState.trigger_mode = b.dataset.val === 'group' ? 'keyword' : 'all';
+        }
+        syncModalSegments();
+      });
+    });
+    document.querySelectorAll('#mReplyGroup .seg-btn').forEach(b => {
+      b.addEventListener('click', () => {
+        App.modalState.reply_mode = b.dataset.val;
+        syncModalSegments();
+      });
+    });
+    document.querySelectorAll('#mTriggerGroup .seg-btn').forEach(b => {
+      b.addEventListener('click', () => {
+        App.modalState.trigger_mode = b.dataset.val;
+        syncModalSegments();
+      });
+    });
+
+    document.getElementById('wlForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = document.getElementById('mName').value.trim();
+      if (!name) return toast('请填写微信会话名称', 'err');
+      const btn = document.getElementById('btnSubmitModal');
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spin"></span>保存中';
+      try {
+        const rawTriggers = document.getElementById('mTriggers').value;
+        const triggers = rawTriggers.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+        const res = await api('/api/whitelist/targets', {
+          method: 'POST',
+          body: JSON.stringify({
+            name,
+            chat_type: App.modalState.chat_type,
+            enabled: true,
+            reply_mode: App.modalState.reply_mode,
+            trigger_mode: App.modalState.trigger_mode,
+            triggers,
+            cooldown_seconds: Number(document.getElementById('mCooldown').value || 8),
+            skill_name: document.getElementById('mSkill').value,
+            model_policy: document.getElementById('mModelPolicy').value,
+            enable_memes: document.getElementById('mMemes').value === 'true',
+            custom_note: document.getElementById('mNote').value.trim(),
+          }),
+        });
+        App.targets = res.targets || App.targets;
+        renderWhitelist();
+        populateSandboxTargets();
+        closeModal();
+        toast(`白名单「${name}」已保存并热生效`, 'ok');
+      } catch (err) {
+        toast(`保存失败：${err.message}`, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '保存白名单';
+      }
+    });
+
+    /* ---------------- Models & Neon Routing (In-Place Flicker-Free Updates) ---------------- */
+    function statusMeta(status) {
+      const m = {
+        READY: ['就绪', 'ok'],
+        NEED_LOGIN: ['待授权', 'warn'],
+        UNCONFIGURED: ['未配置', ''],
+        ERROR: ['异常', 'err'],
+      };
+      return m[status] || [status || '-', ''];
+    }
+
+    function updateModelCardInPlace(card, item) {
+      const hl = item.health || {};
+      const [sLabel, sCls] = statusMeta(hl.status);
+      card.classList.toggle('active', Boolean(item.active));
+      const dot = card.querySelector('[data-role="status"]');
+      if (dot) {
+        dot.className = `status-dot ${sCls}`;
+        dot.textContent = `${sLabel}${hl.latency_ms ? ` · ${hl.latency_ms}ms` : ''}`;
+      }
+      const msg = card.querySelector('[data-role="health-msg"]');
+      if (msg) {
+        msg.className = `m-msg ${hl.status === 'ERROR' ? 'err' : ''}`;
+        msg.textContent = hl.message || '等待探活';
+      }
+      const actBtn = card.querySelector('[data-act="activate"]');
+      if (actBtn && !actBtn.disabled) {
+        actBtn.className = item.active ? 'btn btn-sm' : 'btn btn-sm btn-primary';
+        actBtn.textContent = item.active ? '当前运行中' : '激活切换';
+      }
+    }
+
+    function createModelCard(item) {
+      const pid = item.provider_id;
+      const cap = item.capabilities || {};
+      const prof = item.profile || {};
+      const isAgy = pid === 'agy';
+
+      const card = document.createElement('div');
+      card.className = `m-card ${item.active ? 'active' : ''}`;
+      card.dataset.provider = pid;
+
+      const extraFields = isAgy ? `
+        <div class="field">
+          <label>轻量模型（Low / Medium）</label>
+          <input class="input" data-f="fast_model" type="text" value="${esc(prof.fast_model || 'gemini-4-neon-low')}" />
+        </div>
+        <div class="field">
+          <label>高难模型（High / XHigh）</label>
+          <input class="input" data-f="smart_model" type="text" value="${esc(prof.smart_model || 'gemini-4-neon-high')}" />
+        </div>
+        <div class="field">
+          <label>LLM 专属代理 <span class="hint">可留空直连</span></label>
+          <input class="input" data-f="proxy_url" type="text" value="${esc(prof.proxy_url)}" placeholder="http://host.docker.internal:7897" />
+        </div>
+        <div class="field">
+          <label>回复头部标识</label>
+          <input class="input" data-f="ai_tag" type="text" value="${esc(prof.ai_tag || '【Mochi Agent】')}" />
+        </div>
+      ` : `
+        <div class="field">
+          <label>快速模型</label>
+          <input class="input" data-f="fast_model" type="text" value="${esc(prof.fast_model)}" />
+        </div>
+        <div class="field">
+          <label>深度模型</label>
+          <input class="input" data-f="smart_model" type="text" value="${esc(prof.smart_model)}" />
+        </div>
+        <div class="field">
+          <label>API Key <span class="hint">${prof.has_api_key ? esc(prof.api_key_masked) : '未配置'}</span></label>
+          <input class="input" data-f="api_key" type="password" placeholder="${prof.has_api_key ? '留空保持不变' : '粘贴 sk-...'}" />
+        </div>
+        <div class="field">
+          <label>Base URL</label>
+          <input class="input" data-f="base_url" type="text" value="${esc(prof.base_url)}" />
+        </div>
+      `;
+
+      card.innerHTML = `
+        <div class="m-top">
+          <div>
+            <div class="m-title">${esc(cap.display_name || pid)}</div>
+            <div class="m-sub">槽位 <code>${pid}</code> · ${esc(cap.badge || '')}</div>
+          </div>
+          <span class="status-dot" data-role="status">加载中</span>
+        </div>
+        <div class="m-msg" data-role="health-msg">等待状态</div>
+        <div class="m-form">${extraFields}</div>
+        <div class="m-actions">
+          <button type="button" class="btn btn-sm" data-act="save">保存配置</button>
+          <button type="button" class="btn btn-sm" data-act="test">测速探活</button>
+          <button type="button" class="btn btn-sm ${item.active ? '' : 'btn-primary'}" data-act="activate">${item.active ? '当前运行中' : '激活切换'}</button>
+          ${isAgy ? '<button type="button" class="btn btn-sm" data-act="agy-login">授权登录</button>' : ''}
+        </div>
+        ${isAgy ? `
+          <div class="oauth-panel" data-role="oauth-panel">
+            <div style="font-weight:600;">无头 agy OAuth 授权（仅写入容器私有卷）</div>
+            <div data-role="oauth-url">点击「授权登录」获取一次性授权链接。</div>
+            <div class="oauth-output" data-role="oauth-out" style="display:none;"></div>
+            <div style="display:flex;gap:8px;">
+              <input class="input" data-role="oauth-code" type="text" placeholder="粘贴浏览器授权码或回调 URL" />
+              <button type="button" class="btn btn-sm btn-primary" data-act="oauth-submit">提交授权</button>
+            </div>
+          </div>
+        ` : ''}
+      `;
+
+      const collect = () => {
+        const p = {};
+        card.querySelectorAll('[data-f]').forEach(el => {
+          const v = el.value.trim();
+          if (el.dataset.f === 'api_key') {
+            if (v) p.api_key = v;
+          } else {
+            p[el.dataset.f] = v;
+          }
+        });
+        return p;
+      };
+
+      const btnSave = card.querySelector('[data-act="save"]');
+      btnSave.addEventListener('click', async () => {
+        btnSave.disabled = true;
+        btnSave.innerHTML = '<span class="spin"></span>保存中';
+        try {
+          const res = await api(`/api/models/${pid}`, { method: 'PUT', body: JSON.stringify(collect()) });
+          updateModelCardInPlace(card, { ...item, active: App.modelsData?.active_provider === pid, health: res.health });
+          toast(`已保存 ${pid} 配置`, 'ok');
+        } catch (err) {
+          toast(`保存失败：${err.message}`, 'err');
+        } finally {
+          btnSave.disabled = false;
+          btnSave.textContent = '保存配置';
+        }
+      });
+
+      const btnTest = card.querySelector('[data-act="test"]');
+      btnTest.addEventListener('click', async () => {
+        btnTest.disabled = true;
+        btnTest.innerHTML = '<span class="spin"></span>探活中';
+        try {
+          await api(`/api/models/${pid}`, { method: 'PUT', body: JSON.stringify(collect()) });
+          const res = await api(`/api/models/${pid}/test`, { method: 'POST' });
+          updateModelCardInPlace(card, { ...item, active: App.modelsData?.active_provider === pid, health: res.health });
+          toast(res.health.message, res.ok ? 'ok' : 'err');
+        } catch (err) {
+          toast(`探活失败：${err.message}`, 'err');
+        } finally {
+          btnTest.disabled = false;
+          btnTest.textContent = '测速探活';
+        }
+      });
+
+      const btnAct = card.querySelector('[data-act="activate"]');
+      btnAct.addEventListener('click', async () => {
+        btnAct.disabled = true;
+        btnAct.innerHTML = '<span class="spin"></span>校验激活';
+        try {
+          await api(`/api/models/${pid}`, { method: 'PUT', body: JSON.stringify(collect()) });
+          const res = await api(`/api/models/${pid}/activate`, {
+            method: 'POST',
+            body: JSON.stringify({ verify: true, force: false }),
+          });
+          toast(res.message, res.ok ? 'ok' : 'err');
+          await loadModels(false);
+        } catch (err) {
+          toast(`激活失败：${err.message}`, 'err');
+        } finally {
+          btnAct.disabled = false;
+          const isActive = App.modelsData?.active_provider === pid;
+          btnAct.className = isActive ? 'btn btn-sm' : 'btn btn-sm btn-primary';
+          btnAct.textContent = isActive ? '当前运行中' : '激活切换';
+        }
+      });
+
+      if (isAgy) {
+        const panel = card.querySelector('[data-role="oauth-panel"]');
+        const urlEl = card.querySelector('[data-role="oauth-url"]');
+        const outEl = card.querySelector('[data-role="oauth-out"]');
+        const codeInput = card.querySelector('[data-role="oauth-code"]');
+        const btnLogin = card.querySelector('[data-act="agy-login"]');
+        const btnSub = card.querySelector('[data-act="oauth-submit"]');
+
+        btnLogin.addEventListener('click', async () => {
+          panel.classList.add('open');
+          btnLogin.disabled = true;
+          urlEl.textContent = '正在获取一次性授权链接...';
+          outEl.style.display = 'none';
+          try {
+            await api('/api/models/agy', { method: 'PUT', body: JSON.stringify(collect()) });
+            const res = await api('/api/models/agy/login/start', { method: 'POST' });
+            if (res.auth_url) {
+              urlEl.innerHTML = `请在浏览器打开并完成授权：<br><a href="${esc(res.auth_url)}" target="_blank" rel="noopener">${esc(res.auth_url)}</a>`;
+            } else {
+              urlEl.textContent = res.message || '未获取到链接';
+              if (res.output) { outEl.textContent = res.output; outEl.style.display = 'block'; }
+            }
+          } catch (err) {
+            urlEl.textContent = `获取失败：${err.message}`;
+          } finally {
+            btnLogin.disabled = false;
+          }
+        });
+
+        btnSub.addEventListener('click', async () => {
+          const code = codeInput.value.trim();
+          if (!code) return toast('请先粘贴授权码', 'err');
+          btnSub.disabled = true;
+          btnSub.innerHTML = '<span class="spin"></span>交换令牌';
+          try {
+            const res = await api('/api/models/agy/login/complete', {
+              method: 'POST',
+              body: JSON.stringify({ code }),
+            });
+            if (res.output) { outEl.textContent = res.output; outEl.style.display = 'block'; }
+            if (res.health) {
+              updateModelCardInPlace(card, { ...item, active: App.modelsData?.active_provider === 'agy', health: res.health });
+            }
+            const ok = Boolean(res.health && res.health.ok);
+            toast(ok ? res.health.message : (res.message || '授权未完成'), ok ? 'ok' : 'err');
+            if (ok) {
+              codeInput.value = '';
+              panel.classList.remove('open');
+            }
+          } catch (err) {
+            toast(`提交失败：${err.message}`, 'err');
+          } finally {
+            btnSub.disabled = false;
+            btnSub.textContent = '提交授权';
+          }
+        });
+      }
+
+      updateModelCardInPlace(card, item);
+      return card;
+    }
+
+    async function loadModels(refresh = false) {
+      const seq = ++App.modelsSeq;
+      try {
+        const data = await api(`/api/models?refresh=${refresh ? 'true' : 'false'}`);
+        if (seq !== App.modelsSeq) return;
+        App.modelsData = data;
+
+        const activeItem = (data.providers || []).find(p => p.active);
+        const activeLabel = activeItem ? (activeItem.provider_id === 'agy' ? 'Helium+Neon' : activeItem.provider_id) : data.active_provider;
+        document.getElementById('sideActiveModel').textContent = activeLabel;
+        document.getElementById('navModelTag').textContent = data.active_provider === 'agy' ? 'Hybrid' : data.active_provider;
+
+        document.getElementById('optAutoTag').checked = data.auto_sync_ai_tag !== false;
+        document.getElementById('optTiered').checked = data.enable_tiered_routing !== false;
+
+        const pGrid = document.getElementById('primaryModelsGrid');
+        const eGrid = document.getElementById('extraModelsGrid');
+
+        // Reconcile cards in-place by provider_id so inputs & OAuth panels NEVER reset/flicker
+        (data.providers || []).filter(p => p.provider_id !== 'rule').forEach(item => {
+          const targetGrid = item.primary ? pGrid : eGrid;
+          const existing = targetGrid.querySelector(`.m-card[data-provider="${item.provider_id}"]`);
+          if (existing) {
+            updateModelCardInPlace(existing, item);
+          } else {
+            targetGrid.appendChild(createModelCard(item));
+          }
+        });
+      } catch (err) {
+        toast(`加载模型状态失败：${err.message}`, 'err');
+      }
+    }
+
+    document.getElementById('optAutoTag').addEventListener('change', async (e) => {
+      try {
+        await api('/api/models/options', { method: 'POST', body: JSON.stringify({ auto_sync_ai_tag: e.target.checked }) });
+        toast(e.target.checked ? '已开启 AI 标签联动' : '已关闭 AI 标签联动', 'ok');
+      } catch (err) {
+        e.target.checked = !e.target.checked;
+        toast(err.message, 'err');
+      }
+    });
+
+    document.getElementById('optTiered').addEventListener('change', async (e) => {
+      try {
+        await api('/api/models/options', { method: 'POST', body: JSON.stringify({ enable_tiered_routing: e.target.checked }) });
+        toast(e.target.checked ? '已开启 Neon 四档难度路由' : '已固定使用 High 难度', 'ok');
+      } catch (err) {
+        e.target.checked = !e.target.checked;
+        toast(err.message, 'err');
+      }
+    });
+
+    /* ---------------- Live Skill Sandbox ---------------- */
+    function appendBubble(role, text, meta = '') {
+      const empty = document.getElementById('sbEmpty');
+      if (empty) empty.remove();
+      const box = document.getElementById('sbMessages');
+      const row = document.createElement('div');
+      row.className = `bubble-row ${role}`;
+      row.innerHTML = `<div class="bubble">${esc(text)}</div>${meta ? `<div class="bubble-meta">${esc(meta)}</div>` : ''}`;
+      box.appendChild(row);
+      box.scrollTop = box.scrollHeight;
+      return row;
+    }
+
+    document.getElementById('btnSbClear').addEventListener('click', () => {
+      document.getElementById('sbMessages').innerHTML = '<div class="empty-state" id="sbEmpty">已清空记录，输入测试消息即可实时验证。</div>';
+    });
+
+    document.getElementById('sbForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('sbInput');
+      const text = input.value.trim();
+      if (!text) return;
+      const sel = document.getElementById('sbTargetSelect');
+      const opt = sel.options[sel.selectedIndex];
+      const targetName = sel.value || '文件传输助手';
+      const chatType = (opt && opt.dataset.type) || 'user';
+
+      input.value = '';
+      appendBubble('me', text, `模拟发送至：${targetName}`);
+      const pending = appendBubble('bot', '正在依据 Skill 调用 Neon 实时生成...');
+      const btn = document.getElementById('btnSbSend');
+      btn.disabled = true;
+
+      try {
+        const res = await api('/api/sandbox/chat', {
+          method: 'POST',
+          body: JSON.stringify({ text, target_name: targetName, chat_type: chatType }),
+        });
+        pending.remove();
+        if (!res.ok) {
+          appendBubble('err', res.error || res.sensitive_reason || '生成被拦截', `${res.tier || ''} · ${res.skill_used || ''}`);
+        } else {
+          const meta = `${res.engine} · 难度 ${res.tier} · 技能 ${res.skill_used} · ${res.latency_ms}ms`;
+          (res.bubbles || []).forEach((b, idx) => appendBubble('bot', b, idx === res.bubbles.length - 1 ? meta : ''));
+        }
+      } catch (err) {
+        pending.remove();
+        appendBubble('err', `请求失败：${err.message}`);
+      } finally {
+        btn.disabled = false;
+        input.focus();
+      }
+    });
+
+    /* ---------------- Live Pipeline Trace & Logs ---------------- */
+    const STAGE_LABELS = {
+      detect: '① 检测识别',
+      route: '② 路由判定',
+      l3_guard: '② L3 安全拦截',
+      skill: '③ 技能与选模',
+      llm: '④ 模型生成',
+      llm_live: '④ 模型生成',
+      llm_parse: '④ 输出解析',
+      gate: '⑤ 人设质检',
+      quality_gate: '⑤ 人设质检',
+      send: '⑥ 核验发送',
+      driver_send: '⑥ 核验发送',
+      whitelist: '白名单配置',
+      model: '模型配置',
+    };
+
+    function shortTime(ts) {
+      const s = String(ts || '');
+      const parts = s.split(' ');
+      return parts.length > 1 ? parts[1] : s;
+    }
+
+    function filteredLogs() {
+      return App.logs.filter(ev => {
+        if (App.logLevelFilter === 'issues' && ev.level !== 'warn' && ev.level !== 'error') return false;
+        if (App.logTargetFilter && ev.target !== App.logTargetFilter) return false;
+        return true;
+      });
+    }
+
+    function renderLogs() {
+      document.getElementById('navLogCount').textContent = String(App.logs.length);
+      const list = filteredLogs();
+      const traceWrap = document.getElementById('logTraceWrap');
+      const rawWrap = document.getElementById('logRawWrap');
+      const rawTable = document.getElementById('logRawTable');
+
+      if (App.logViewMode === 'trace') {
+        traceWrap.style.display = 'flex';
+        rawWrap.style.display = 'none';
+
+        const groups = new Map();
+        const orphanSystem = [];
+        list.forEach(ev => {
+          if (ev.trace_id) {
+            if (!groups.has(ev.trace_id)) groups.set(ev.trace_id, []);
+            groups.get(ev.trace_id).push(ev);
+          } else {
+            orphanSystem.push(ev);
+          }
+        });
+
+        const cards = Array.from(groups.entries()).reverse(); // newest trace first
+        if (!cards.length && !orphanSystem.length) {
+          traceWrap.innerHTML = '<div class="card"><div class="empty-state">暂无匹配的监控日志。向白名单会话发一条消息即可在此看到完整 6 步实时追踪。</div></div>';
+          return;
+        }
+
+        let html = '';
+        cards.forEach(([tid, steps]) => {
+          const first = steps[0];
+          const last = steps[steps.length - 1];
+          const hasErr = steps.some(s => s.level === 'error');
+          const hasWarn = steps.some(s => s.level === 'warn');
+          const sentOk = steps.some(s => s.category === 'send' && s.level === 'info');
+          const badgeHtml = hasErr
+            ? '<span class="tag" style="background:var(--danger-soft);color:var(--danger);border-color:var(--danger-border);">执行异常</span>'
+            : sentOk
+              ? '<span class="tag accent">已完成并发送</span>'
+              : hasWarn
+                ? '<span class="tag warn">跳过 / 拦截</span>'
+                : '<span class="tag">处理中...</span>';
+
+          const stepsHtml = steps.map(s => {
+            const stage = STAGE_LABELS[s.category] || s.category;
+            let metaBlock = '';
+            if (s.meta_json && s.meta_json !== '{}' && s.meta_json.trim() !== '') {
+              let pretty = s.meta_json;
+              try { pretty = JSON.stringify(JSON.parse(s.meta_json), null, 2); } catch (_) {}
+              metaBlock = `<details class="t-meta"><summary>查看结构化详情</summary><pre>${esc(pretty)}</pre></details>`;
+            }
+            return `
+              <div class="t-step ${esc(s.level)}">
+                <div class="t-time">${esc(shortTime(s.created_at))}</div>
+                <div class="t-stage">${esc(stage)}</div>
+                <div class="t-msg">${esc(s.message)}${metaBlock}</div>
+              </div>`;
+          }).join('');
+
+          html += `
+            <div class="trace-card ${hasErr ? 'has-err' : ''}">
+              <div class="trace-hd">
+                <div class="trace-hd-left">
+                  <span class="trace-id">#${esc(tid)}</span>
+                  <strong>${esc(first.target)}</strong>
+                  <span class="tag">${esc(first.channel_id)}</span>
+                  ${badgeHtml}
+                </div>
+                <span class="hint">${esc(last.created_at)} · 共 ${steps.length} 步</span>
+              </div>
+              <div class="trace-steps">${stepsHtml}</div>
+            </div>`;
+        });
+
+        if (orphanSystem.length) {
+          const recentSys = orphanSystem.slice(-12).reverse().map(s => `
+            <div class="t-step ${esc(s.level)}">
+              <div class="t-time">${esc(shortTime(s.created_at))}</div>
+              <div class="t-stage">${esc(STAGE_LABELS[s.category] || s.category)}</div>
+              <div class="t-msg"><strong>[${esc(s.target)}]</strong> ${esc(s.message)}</div>
+            </div>`).join('');
+          html += `
+            <div class="trace-card">
+              <div class="trace-hd">
+                <div class="trace-hd-left"><strong>系统与配置事件</strong><span class="tag">最近 ${Math.min(12, orphanSystem.length)} 条</span></div>
+                <span class="hint">模型切换 / 白名单变更 / 系统事件</span>
+              </div>
+              <div class="trace-steps">${recentSys}</div>
+            </div>`;
+        }
+        traceWrap.innerHTML = html;
+      } else {
+        traceWrap.style.display = 'none';
+        rawWrap.style.display = 'block';
+        if (!list.length) {
+          rawTable.innerHTML = '<div class="empty-state">暂无事件记录。</div>';
+          return;
+        }
+        rawTable.innerHTML = list.slice().reverse().map(ev => `
+          <div class="raw-row ${esc(ev.level)}">
+            <div class="t-time">${esc(shortTime(ev.created_at))}</div>
+            <div class="t-stage">${esc(STAGE_LABELS[ev.category] || ev.category)}</div>
+            <div><strong>${esc(ev.target)}</strong>${ev.trace_id ? `<div class="trace-id" style="margin-top:2px;display:inline-block;">#${esc(ev.trace_id)}</div>` : ''}</div>
+            <div class="t-msg">${esc(ev.message)}</div>
+          </div>`).join('');
+      }
+    }
+
+    async function loadLogs(incremental = true) {
+      const seq = ++App.logsSeq;
+      const since = incremental ? App.logLatestId : 0;
+      try {
+        const data = await api(`/api/logs?since_id=${since}&limit=200`);
+        if (seq !== App.logsSeq) return;
+        const incoming = data.events || [];
+        if (!incremental) {
+          App.logs = incoming;
+        } else if (incoming.length) {
+          const existingIds = new Set(App.logs.map(x => x.id));
+          incoming.forEach(ev => {
+            if (!existingIds.has(ev.id)) App.logs.push(ev);
+          });
+          if (App.logs.length > 400) App.logs = App.logs.slice(-400);
+        }
+        if (data.latest_id && data.latest_id > App.logLatestId) {
+          App.logLatestId = data.latest_id;
+        }
+        if (data.drivers) {
+          App.drivers = data.drivers;
+          renderDriverStatus();
+        }
+        document.getElementById('navLogCount').textContent = String(App.logs.length);
+        if (App.view === 'logs' && (!incremental || incoming.length > 0)) {
+          renderLogs();
+        }
+      } catch (_) {}
+    }
+
+    document.querySelectorAll('#logModeGroup .seg-btn').forEach(b => {
+      b.addEventListener('click', () => {
+        App.logViewMode = b.dataset.val;
+        document.querySelectorAll('#logModeGroup .seg-btn').forEach(x => x.classList.toggle('active', x.dataset.val === App.logViewMode));
+        renderLogs();
+      });
+    });
+
+    document.querySelectorAll('#logLevelGroup .seg-btn').forEach(b => {
+      b.addEventListener('click', () => {
+        App.logLevelFilter = b.dataset.val;
+        document.querySelectorAll('#logLevelGroup .seg-btn').forEach(x => x.classList.toggle('active', x.dataset.val === App.logLevelFilter));
+        renderLogs();
+      });
+    });
+
+    document.getElementById('logTargetFilter').addEventListener('change', (e) => {
+      App.logTargetFilter = e.target.value;
+      renderLogs();
+    });
+
+    document.getElementById('logAutoFollow').addEventListener('change', (e) => {
+      App.logAutoFollow = e.target.checked;
+      toast(App.logAutoFollow ? '已开启 2 秒实时追踪' : '已暂停实时追踪', 'ok');
+    });
+
+    document.getElementById('btnCopyLogs').addEventListener('click', async () => {
+      const lines = filteredLogs().slice(-60).map(ev =>
+        `[${ev.created_at}] [${ev.level.toUpperCase()}] [${ev.trace_id || 'sys'}] [${ev.target}] (${ev.category}) ${ev.message}`
+      );
+      const dump = lines.join('\n') || '(当前无日志)';
+      try {
+        await navigator.clipboard.writeText(dump);
+        toast(`已复制最近 ${lines.length} 条诊断日志，可直接粘贴排查`, 'ok');
+      } catch (_) {
+        toast('浏览器未授权剪贴板，请手动选中复制', 'err');
+      }
+    });
+
+    document.getElementById('btnClearLogs').addEventListener('click', async () => {
+      const btn = document.getElementById('btnClearLogs');
+      if (btn.dataset.armed !== '1') {
+        btn.dataset.armed = '1';
+        btn.className = 'btn btn-sm btn-danger-solid';
+        btn.textContent = '确认清空';
+        setTimeout(() => {
+          if (btn.dataset.armed === '1') {
+            btn.dataset.armed = '0';
+            btn.className = 'btn btn-sm btn-danger-ghost';
+            btn.textContent = '清空日志';
+          }
+        }, 3500);
+        return;
+      }
+      btn.disabled = true;
+      try {
+        await api('/api/logs', { method: 'DELETE' });
+        App.logs = [];
+        App.logLatestId = 0;
+        renderLogs();
+        toast('日志已清空', 'ok');
+      } catch (err) {
+        toast(`清空失败：${err.message}`, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.dataset.armed = '0';
+        btn.className = 'btn btn-sm btn-danger-ghost';
+        btn.textContent = '清空日志';
+      }
+    });
+
+    /* ---------------- Top Refresh & Lightweight Health Poll ---------------- */
+    document.getElementById('btnTopRefresh').addEventListener('click', async () => {
+      const btn = document.getElementById('btnTopRefresh');
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spin"></span>刷新中';
+      try {
+        await loadWhitelist();
+        await loadModels(App.view === 'models');
+        await loadLogs(false);
+        toast('状态已刷新', 'ok');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '刷新状态';
+      }
+    });
+
+    async function pollLightweightHealth() {
+      try {
+        const h = await api('/api/health');
+        if (h.drivers) {
+          App.drivers = h.drivers;
+          renderDriverStatus();
+        }
+        if (h.active_provider) {
+          document.getElementById('sideActiveModel').textContent = h.active_provider === 'agy' ? 'Helium+Neon' : h.active_provider;
+          document.getElementById('navModelTag').textContent = h.active_provider === 'agy' ? 'Hybrid' : h.active_provider;
+        }
+      } catch (_) {}
+    }
+
+    (async function boot() {
+      await Promise.all([loadWhitelist(), loadModels(false), loadLogs(false)]);
+      setInterval(pollLightweightHealth, 8000);
+      setInterval(() => {
+        if (App.logAutoFollow) loadLogs(true);
+      }, 2000);
+    })();
+  </script>
+</body>
+</html>

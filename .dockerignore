@@ -1,0 +1,9 @@
+.git
+.github
+.env
+data
+logs
+docs
+rust-agent/target
+*.md
+!rust-agent/**/*.md

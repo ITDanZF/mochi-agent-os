@@ -1,0 +1,11 @@
+[package]
+name = "yuzu-skills"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+yuzu-core = { path = "../yuzu-core" }
+serde.workspace = true
+serde_yaml.workspace = true
+anyhow.workspace = true
+tracing.workspace = true

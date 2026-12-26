@@ -1,0 +1,36 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust-agent
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-agent
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Check release compilation
+        run: cargo check --release --bin yuzu-agent

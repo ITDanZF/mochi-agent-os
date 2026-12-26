@@ -1,0 +1,1107 @@
+//! Pure Rust WeChat 4.1 `ChannelDriver` implementation:
+//! - Single-Writer `UiActor` serializes all X11 reads & writes
+//! - Downsampled FrameDiff avoids idle OCR CPU burn
+//! - Left-sidebar unread red-dot scanning switches into whitelisted chats automatically
+//! - Strict pre-send header OCR verification aborts on mismatch (ZERO cross-chat misrouting)
+//! - Multi-message batch extraction per chat (never drops burst messages)
+
+use crate::actor::{UiActorHandle, UiJob};
+use crate::inbox::{
+    clean_sidebar_row_title, crop_active_sidebar_preview, crop_sidebar_text_strip,
+    detect_unread_badges, dhash_hamming, header_matches_target, mask_non_text_bubbles,
+    sidebar_row_matches_target, FrameDiffer, UnreadBadge,
+};
+use crate::ocr::{OcrEngine, OcrLine, TesseractOcrEngine};
+use crate::x11::{
+    capture_window_bg, click_window_rel, find_wechat_window, paste_image_and_send,
+    paste_text_and_send, search_and_open_chat, WindowRect,
+};
+use anyhow::{bail, Result};
+use async_trait::async_trait;
+use chrono::Local;
+use image::GenericImageView;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+use yuzu_core::{
+    ActionIntent, ActionReceipt, CanonicalEvent, ChannelCapabilities, ChannelDriver, ContentBlock,
+    DriverHealth, DriverStatus, ThreadKind, UiGeometryConfig, VisibleThreadSummary,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeChatState {
+    Ready,
+    LoginRequired,
+    NotRunning,
+}
+
+impl From<WeChatState> for DriverStatus {
+    fn from(s: WeChatState) -> Self {
+        match s {
+            WeChatState::Ready => DriverStatus::Ready,
+            WeChatState::LoginRequired => DriverStatus::LoginRequired,
+            WeChatState::NotRunning => DriverStatus::NotRunning,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatMessage {
+    pub side: String, // "left" | "center" | "right"
+    pub text: String,
+    pub score: f32,
+    pub top: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_dhash: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WeChatSnapshot {
+    pub state: WeChatState,
+    pub active_chat_title: String,
+    pub messages: Vec<ChatMessage>,
+    pub unread_badges: Vec<(i32, i32)>,
+    pub skipped_idle_ocr: bool,
+}
+
+struct DriverRuntimeInner {
+    ocr: Arc<dyn OcrEngine>,
+    geom: UiGeometryConfig,
+    inbound_media_dir: PathBuf,
+    whitelist: RwLock<HashSet<String>>,
+    owner_channels: RwLock<HashSet<String>>,
+    visible_sidebar: RwLock<Vec<(VisibleThreadSummary, i32, i32)>>,
+    differ: Mutex<FrameDiffer>,
+    last_full_ocr: Mutex<Option<Instant>>,
+    last_health: RwLock<DriverHealth>,
+}
+
+impl DriverRuntimeInner {
+    const LOGIN_MARKERS: &'static [&'static str] = &[
+        "扫码登录",
+        "进入微信",
+        "切换账号",
+        "手机确认登录",
+        "登录微信",
+        "登录",
+    ];
+
+    fn now_str() -> String {
+        Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    }
+
+    fn assert_whitelisted(&self, target: &str) -> Result<()> {
+        let guard = self.whitelist.read().expect("whitelist lock poisoned");
+        if !guard.iter().any(|w| header_matches_target(target, w)) {
+            bail!("安全拦截：目标会话 `{target}` 不在白名单中，已拒绝操作");
+        }
+        Ok(())
+    }
+
+    fn match_whitelist_canonical(&self, header_title: &str) -> Option<String> {
+        let guard = self.whitelist.read().expect("whitelist lock poisoned");
+        guard
+            .iter()
+            .find(|w| header_matches_target(header_title, w))
+            .cloned()
+    }
+
+    fn crop_header_region(&self, img: &image::DynamicImage) -> (image::DynamicImage, u32, u32) {
+        let (w, h) = img.dimensions();
+        let header_left = self.geom.sidebar_right_px.min((w as f32 * 0.36) as u32);
+        // Linux WeChat 4.1 top window controls (pin/min/max/close) occupy y=0..36;
+        // chat title text sits cleanly inside y=38..86, excluding the 3 right-side header icons (💬⌄ 📞 ⋯, ~168px).
+        let header_top = self.geom.header_top_px.max(38).min(h.saturating_sub(24));
+        let header_bottom = self
+            .geom
+            .header_bottom_px
+            .min((h as f32 * 0.14) as u32)
+            .max(header_top + 36)
+            .min(h);
+        let crop_x = (header_left + 8).min(w.saturating_sub(16));
+        let crop_w = w.saturating_sub(crop_x + 168).max(40);
+        let crop_h = header_bottom.saturating_sub(header_top).max(20);
+        let crop = img.crop_imm(crop_x, header_top, crop_w, crop_h);
+        (crop, header_left, header_bottom)
+    }
+
+    fn extract_header_title(lines: &[OcrLine], crop_width: u32) -> String {
+        let max_left = (crop_width as f32) * 0.55;
+        lines
+            .iter()
+            .filter(|l| l.left <= max_left)
+            .map(|l| l.text.trim())
+            .find(|t| !t.is_empty() && !t.contains("搜一搜") && t.chars().count() >= 2)
+            .or_else(|| {
+                lines
+                    .iter()
+                    .map(|l| l.text.trim())
+                    .find(|t| !t.is_empty() && !t.contains("搜一搜"))
+            })
+            .unwrap_or("")
+            .to_string()
+    }
+
+    async fn read_header_only(&self, win: u32, rect: WindowRect) -> Result<(WeChatState, String)> {
+        let img = capture_window_bg(win, rect)?;
+        let (w, _h) = img.dimensions();
+        if w < 520 {
+            return Ok((WeChatState::LoginRequired, String::new()));
+        }
+        let (header_img, _, _) = self.crop_header_region(&img);
+        let hw = header_img.width();
+        let header_lines = self.ocr.recognize(&header_img).await.unwrap_or_default();
+        if Self::looks_like_login(&header_lines) && header_lines.len() <= 2 {
+            return Ok((WeChatState::LoginRequired, String::new()));
+        }
+        let title = Self::extract_header_title(&header_lines, hw);
+        Ok((WeChatState::Ready, title))
+    }
+
+    async fn capture_snapshot(&self, force_ocr: bool) -> Result<WeChatSnapshot> {
+        let Some((win, rect)) = find_wechat_window()? else {
+            self.update_health(DriverStatus::NotRunning, "", "未检测到运行中的微信窗口");
+            return Ok(WeChatSnapshot {
+                state: WeChatState::NotRunning,
+                active_chat_title: String::new(),
+                messages: Vec::new(),
+                unread_badges: Vec::new(),
+                skipped_idle_ocr: false,
+            });
+        };
+
+        let img = capture_window_bg(win, rect)?;
+        let (w, h) = img.dimensions();
+        if w < 520 {
+            self.update_health(DriverStatus::LoginRequired, "", "检测到微信登录窗口，请扫码登录");
+            return Ok(WeChatSnapshot {
+                state: WeChatState::LoginRequired,
+                active_chat_title: String::new(),
+                messages: Vec::new(),
+                unread_badges: Vec::new(),
+                skipped_idle_ocr: false,
+            });
+        }
+
+        // Skip redundant OCR when screen is visually unchanged (saves CPU on idle screens)
+        let frame_changed = self.differ.lock().expect("differ lock").has_changed(&img, 1.2);
+        let stale = self
+            .last_full_ocr
+            .lock()
+            .expect("ocr ts lock")
+            .map_or(true, |t| t.elapsed() >= Duration::from_secs(15));
+        if !force_ocr && !frame_changed && !stale {
+            let active = self.last_health.read().expect("health lock").active_thread.clone();
+            self.update_health(DriverStatus::Ready, &active, "画面静止跳过 OCR");
+            return Ok(WeChatSnapshot {
+                state: WeChatState::Ready,
+                active_chat_title: active,
+                messages: Vec::new(),
+                unread_badges: Vec::new(),
+                skipped_idle_ocr: true,
+            });
+        }
+
+        let badges: Vec<UnreadBadge> = detect_unread_badges(&img, &self.geom);
+        // STRICT WHITELIST PRE-CHECK BEFORE CLICKING:
+        // Only record unread badge click coordinates whose row title OCR matches an enabled whitelist entry!
+        // Never blindly click service accounts, red-logo avatars, or non-whitelisted chats.
+        let mut whitelisted_unread_coords: Vec<(i32, i32)> = Vec::new();
+        if !badges.is_empty() {
+            let wl_snapshot: Vec<String> = self
+                .whitelist
+                .read()
+                .expect("whitelist lock")
+                .iter()
+                .cloned()
+                .collect();
+            for b in &badges {
+                let (cx, cy, cw, ch) = b.title_crop;
+                let row_img = img.crop_imm(cx, cy, cw, ch);
+                let row_lines = self.ocr.recognize(&row_img).await.unwrap_or_default();
+                let row_title: String = row_lines
+                    .iter()
+                    .map(|l| l.text.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let matched = wl_snapshot.iter().any(|w| sidebar_row_matches_target(&row_title, w));
+                info!(row = b.row_index, row_title = %row_title, matched = matched, "inspected sidebar unread badge");
+                if matched {
+                    whitelisted_unread_coords.push((b.click_x, b.click_y));
+                }
+            }
+        }
+        let unread_coords = whitelisted_unread_coords;
+
+        let (header_img, header_left, header_bottom) = self.crop_header_region(&img);
+        let hw = header_img.width();
+        let header_lines = self.ocr.recognize(&header_img).await.unwrap_or_default();
+        if Self::looks_like_login(&header_lines) && header_lines.len() <= 2 {
+            self.update_health(DriverStatus::LoginRequired, "", "等待扫码登录");
+            return Ok(WeChatSnapshot {
+                state: WeChatState::LoginRequired,
+                active_chat_title: String::new(),
+                messages: Vec::new(),
+                unread_badges: Vec::new(),
+                skipped_idle_ocr: false,
+            });
+        }
+
+        let title = Self::extract_header_title(&header_lines, hw);
+
+        // Refresh 3rd-person global sidebar snapshot (all visible chats + previews + click coordinates) in 1 OCR call
+        self.refresh_visible_sidebar(&img, &badges).await;
+
+        let msg_top = header_bottom;
+        let msg_left = (header_left + 60).min(w.saturating_sub(120));
+        let msg_w = w.saturating_sub(msg_left + 68).max(160);
+        let input_h = self.geom.input_height_px.min(162).max(145);
+        let msg_h = h.saturating_sub(msg_top + input_h).max(120);
+        let msg_img = img.crop_imm(msg_left, msg_top, msg_w, msg_h);
+
+        // Fundamental pre-OCR bubble segmentation: mask out stickers, memes, photos, and
+        // standalone timestamps so Tesseract ONLY sees genuine WeChat text bubbles.
+        let (masked_msg_img, mask_stats) = mask_non_text_bubbles(&msg_img);
+        if mask_stats.masked_non_text_objects > 0 {
+            info!(
+                kept_bubbles = mask_stats.kept_text_bubbles,
+                masked_media = mask_stats.masked_non_text_objects,
+                dark_mode = mask_stats.is_dark_mode,
+                "masked non-text stickers/media before message-pane OCR"
+            );
+        }
+        let msg_lines = self.ocr.recognize(&masked_msg_img).await.unwrap_or_default();
+        let rgb = masked_msg_img.to_rgb8();
+
+        let pane_w = msg_w.max(1) as f32;
+        let mut messages = Vec::with_capacity(msg_lines.len());
+        for line in msg_lines {
+            // Defense-in-depth post-OCR sanity filter against residual non-text noise
+            let line_h = (line.bottom - line.top).max(0.0);
+            if line_h < 7.0 || line_h > 46.0 {
+                continue;
+            }
+            let has_cjk = line
+                .text
+                .chars()
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+            if !has_cjk && line.text.chars().count() <= 3 && line.score < 0.62 {
+                continue;
+            }
+
+            let left_ratio = line.left / pane_w;
+            let right_ratio = line.right / pane_w;
+            let cx_ratio = line.cx() / pane_w;
+            let is_green_bubble = Self::has_wechat_green_bg(&rgb, &line);
+            let side = if is_green_bubble || (right_ratio > 0.78 && left_ratio > 0.30) {
+                "right"
+            } else if cx_ratio > 0.42 && cx_ratio < 0.58 && (right_ratio - left_ratio) < 0.25 {
+                "center"
+            } else {
+                "left"
+            };
+            messages.push(ChatMessage {
+                side: side.into(),
+                text: line.text,
+                score: line.score,
+                top: line.top,
+                image_path: None,
+                media_dhash: None,
+            });
+        }
+
+        // Integrate masked non-text media objects (stickers, animated memes, photos) into the
+        // unified top-to-bottom timeline so:
+        // - Right-side outgoing memes anchor the bottom-of-thread boundary;
+        // - Left-side incoming stickers/images are cropped cleanly for native multimodal vision!
+        if !mask_stats.media_objects.is_empty() {
+            let has_left_media = mask_stats.media_objects.iter().any(|m| m.side == "left");
+            let mut sidebar_media_hint = String::new();
+            if has_left_media {
+                if let Some(preview_crop) = crop_active_sidebar_preview(&img, &self.geom) {
+                    if let Ok(preview_lines) = self.ocr.recognize(&preview_crop).await {
+                        let raw_preview: String = preview_lines
+                            .iter()
+                            .map(|l| l.text.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if raw_preview.contains("动画表情")
+                            || raw_preview.contains("表情")
+                            || raw_preview.contains("图片")
+                        {
+                            sidebar_media_hint = raw_preview;
+                        }
+                    }
+                }
+            }
+
+            let _ = std::fs::create_dir_all(&self.inbound_media_dir);
+            let last_left_media_idx = mask_stats
+                .media_objects
+                .iter()
+                .rposition(|m| m.side == "left");
+
+            for (idx, media) in mask_stats.media_objects.iter().enumerate() {
+                if media.side == "right" {
+                    messages.push(ChatMessage {
+                        side: "right".into(),
+                        text: format!("[己方图片:{:016x}]", media.dhash),
+                        score: 1.0,
+                        top: media.rect.1 as f32,
+                        image_path: None,
+                        media_dhash: Some(media.dhash),
+                    });
+                } else if media.side == "left" {
+                    let (mx, my, mw, mh) = media.rect;
+                    let crop = msg_img.crop_imm(mx, my, mw, mh);
+                    let fname = format!("wx_media_{:016x}.png", media.dhash);
+                    let fpath = self.inbound_media_dir.join(&fname);
+                    if !fpath.exists() {
+                        let _ = crop.to_rgb8().save_with_format(&fpath, image::ImageFormat::Png);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = std::fs::set_permissions(&fpath, std::fs::Permissions::from_mode(0o644));
+                        }
+                    }
+                    let label = if Some(idx) == last_left_media_idx && !sidebar_media_hint.is_empty() {
+                        format!("[对方发来表情包/图片 · 微信预览：{}]", sidebar_media_hint)
+                    } else {
+                        "[对方发来一张表情包/图片]".to_string()
+                    };
+                    messages.push(ChatMessage {
+                        side: "left".into(),
+                        text: label,
+                        score: 1.0,
+                        top: my as f32,
+                        image_path: Some(fpath.display().to_string()),
+                        media_dhash: Some(media.dhash),
+                    });
+                }
+            }
+            messages.sort_by(|a, b| a.top.partial_cmp(&b.top).unwrap_or(std::cmp::Ordering::Equal));
+        }
+
+        *self.last_full_ocr.lock().expect("ocr ts lock") = Some(Instant::now());
+        self.update_health(
+            DriverStatus::Ready,
+            &title,
+            &format!("活跃会话：{}（未读红点 {} 个）", title, unread_coords.len()),
+        );
+
+        Ok(WeChatSnapshot {
+            state: WeChatState::Ready,
+            active_chat_title: title,
+            messages,
+            unread_badges: unread_coords,
+            skipped_idle_ocr: false,
+        })
+    }
+
+    /// 5-step atomic send executed exclusively inside the Single-Writer UiActor:
+    /// 1) Whitelist assert -> 2) Switch if not active -> 3) Strict OCR header verification
+    /// -> 4) Humanized bubble paste + attachments -> 5) Reset FrameDiffer for next poll.
+    async fn atomic_send_inner(
+        &self,
+        target: &str,
+        bubbles: &[String],
+        attachments: &[PathBuf],
+    ) -> Result<ActionReceipt> {
+        self.assert_whitelisted(target)?;
+        let Some((win, rect)) = find_wechat_window()? else {
+            bail!("未检测到运行中的微信窗口，无法发送消息");
+        };
+
+        let (st, mut active_title) = self.read_header_only(win, rect).await?;
+        if st != WeChatState::Ready {
+            bail!("微信当前未处于就绪状态（{st:?}），中止发送");
+        }
+
+        if !header_matches_target(&active_title, target) {
+            info!(from = %active_title, to = %target, "switching WeChat conversation before atomic send");
+            // Prefer direct sidebar row click when target is already visible on screen (faster & avoids Ctrl+F popup quirks)
+            let direct_click = self
+                .visible_sidebar
+                .read()
+                .expect("sidebar lock")
+                .iter()
+                .find(|(item, _, _)| sidebar_row_matches_target(&item.title, target))
+                .map(|(_, cx, cy)| (*cx, *cy));
+            if let Some((cx, cy)) = direct_click {
+                info!(to = %target, x = cx, y = cy, "clicking visible sidebar row directly");
+                let _ = click_window_rel(win, rect, cx, cy).await;
+                let (_, verified) = self.read_header_only(win, rect).await?;
+                active_title = verified;
+            }
+            if !header_matches_target(&active_title, target) {
+                search_and_open_chat(win, rect, target).await?;
+                let (_, verified) = self.read_header_only(win, rect).await?;
+                active_title = verified;
+            }
+        }
+
+        // STRICT anti-misroute guard: NEVER send if header does not exactly match target!
+        if !header_matches_target(&active_title, target) {
+            bail!(
+                "防串群硬拦截：目标会话为 `{target}`，但当前激活窗口标题为 `{active_title}`，已中止发送！"
+            );
+        }
+
+        let mut sent_count = 0usize;
+        for (idx, bubble) in bubbles.iter().enumerate() {
+            paste_text_and_send(win, rect, bubble).await?;
+            sent_count += 1;
+            if idx + 1 < bubbles.len() {
+                tokio::time::sleep(Duration::from_millis(650)).await;
+            }
+        }
+        for att in attachments {
+            if att.exists() {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                paste_image_and_send(win, rect, att).await?;
+                sent_count += 1;
+            }
+        }
+        self.differ.lock().expect("differ lock").reset();
+
+        Ok(ActionReceipt {
+            ok: true,
+            channel_id: "wechat".into(),
+            thread_id: target.into(),
+            sent_count,
+            detail: format!("已核验标题 `{active_title}` 并发送 {sent_count} 条内容"),
+        })
+    }
+
+    async fn refresh_visible_sidebar(&self, img: &image::DynamicImage, badges: &[UnreadBadge]) {
+        let Some((strip, list_top, row_h, click_x, max_rows)) =
+            crop_sidebar_text_strip(img, &self.geom)
+        else {
+            return;
+        };
+        let Ok(lines) = self.ocr.recognize(&strip).await else {
+            return;
+        };
+        let unread_rows: HashSet<usize> = badges.iter().map(|b| b.row_index).collect();
+        let mut row_titles: Vec<Vec<String>> = vec![Vec::new(); max_rows];
+        let mut row_previews: Vec<Vec<String>> = vec![Vec::new(); max_rows];
+        for l in lines {
+            let txt = l.text.trim();
+            if txt.is_empty() {
+                continue;
+            }
+            let cy = (l.top + l.bottom) * 0.5;
+            let row = (cy / row_h as f32).floor() as usize;
+            if row >= max_rows {
+                continue;
+            }
+            let in_row_y = cy - (row as f32 * row_h as f32);
+            if in_row_y < (row_h as f32 * 0.48) {
+                row_titles[row].push(txt.to_string());
+            } else {
+                row_previews[row].push(txt.to_string());
+            }
+        }
+        let mut parsed = Vec::new();
+        for r in 0..max_rows {
+            let title = clean_sidebar_row_title(&row_titles[r].join(" "));
+            if title.is_empty() {
+                continue;
+            }
+            let preview = row_previews[r].join(" ").trim().to_string();
+            let click_y = (list_top + (r as u32) * row_h + row_h / 2) as i32;
+            parsed.push((
+                VisibleThreadSummary {
+                    title,
+                    preview,
+                    has_unread: unread_rows.contains(&r),
+                },
+                click_x,
+                click_y,
+            ));
+        }
+        if !parsed.is_empty() {
+            *self.visible_sidebar.write().expect("sidebar lock") = parsed;
+        }
+    }
+
+    fn update_health(&self, status: DriverStatus, active_thread: &str, detail: &str) {
+        let mut h = self.last_health.write().expect("health lock");
+        h.status = status;
+        h.active_thread = active_thread.to_string();
+        h.detail = detail.to_string();
+        h.checked_at = Self::now_str();
+    }
+
+    fn looks_like_login(lines: &[OcrLine]) -> bool {
+        lines
+            .iter()
+            .any(|l| Self::LOGIN_MARKERS.iter().any(|m| l.text.contains(m)))
+    }
+
+    fn has_wechat_green_bg(rgb: &image::RgbImage, line: &OcrLine) -> bool {
+        let (w, h) = rgb.dimensions();
+        let x1 = (line.left as u32).saturating_sub(4).min(w.saturating_sub(1));
+        let x2 = (line.right as u32 + 4).min(w);
+        let y1 = (line.top as u32).saturating_sub(2).min(h.saturating_sub(1));
+        let y2 = (line.bottom as u32 + 2).min(h);
+        let mut green_px = 0u32;
+        let mut total_px = 0u32;
+        for y in (y1..y2).step_by(2) {
+            for x in (x1..x2).step_by(2) {
+                let p = rgb.get_pixel(x, y);
+                let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+                total_px += 1;
+                if g >= 135 && (g - r) >= 24 && (g - b) >= 24 {
+                    green_px += 1;
+                }
+            }
+        }
+        total_px > 0 && (green_px as f32 / total_px as f32) >= 0.08
+    }
+}
+
+/// Platform-agnostic `ChannelDriver` implementation for Linux WeChat 4.1.
+pub struct WeChatDriver {
+    inner: Arc<DriverRuntimeInner>,
+    actor: UiActorHandle<WeChatSnapshot, ActionReceipt>,
+    /// Tracks per-chat seen OCR lines inside the driver so initial restart baseline is seeded
+    /// without replaying history, and burst messages are collected as a full batch.
+    seeded_baselines: Mutex<HashMap<String, HashSet<String>>>,
+    /// Perceptual dHash history per chat so animated stickers don't re-trigger on frame changes.
+    seen_media_dhashes: Mutex<HashMap<String, Vec<u64>>>,
+}
+
+impl WeChatDriver {
+    pub fn new(
+        ocr: Arc<dyn OcrEngine>,
+        geom: UiGeometryConfig,
+        owner_channels: Vec<String>,
+        inbound_media_dir: PathBuf,
+    ) -> Self {
+        let mut wl = HashSet::new();
+        for ch in &owner_channels {
+            wl.insert(ch.clone());
+        }
+        let owners: HashSet<String> = owner_channels.into_iter().collect();
+
+        let inner = Arc::new(DriverRuntimeInner {
+            ocr,
+            geom,
+            inbound_media_dir,
+            whitelist: RwLock::new(wl),
+            owner_channels: RwLock::new(owners),
+            visible_sidebar: RwLock::new(Vec::new()),
+            differ: Mutex::new(FrameDiffer::default()),
+            last_full_ocr: Mutex::new(None),
+            last_health: RwLock::new(DriverHealth {
+                channel_id: "wechat".into(),
+                status: DriverStatus::NotRunning,
+                active_thread: String::new(),
+                detail: "初始化中".into(),
+                checked_at: DriverRuntimeInner::now_str(),
+            }),
+        });
+
+        let exec_inner = inner.clone();
+        let actor = UiActorHandle::spawn(move |job| {
+            let inner = exec_inner.clone();
+            async move {
+                match job {
+                    UiJob::Scan { reply } => {
+                        let _ = reply.send(inner.capture_snapshot(false).await);
+                    }
+                    UiJob::ClickAndScan { rel_x, rel_y, reply } => {
+                        let res = async {
+                            let Some((win, rect)) = find_wechat_window()? else {
+                                bail!("未检测到运行中的微信窗口");
+                            };
+                            click_window_rel(win, rect, rel_x, rel_y).await?;
+                            inner.capture_snapshot(true).await
+                        }
+                        .await;
+                        let _ = reply.send(res);
+                    }
+                    UiJob::AtomicSend {
+                        target,
+                        bubbles,
+                        attachments,
+                        reply,
+                    } => {
+                        let _ = reply.send(inner.atomic_send_inner(&target, &bubbles, &attachments).await);
+                    }
+                }
+            }
+        });
+
+        Self {
+            inner,
+            actor,
+            seeded_baselines: Mutex::new(HashMap::new()),
+            seen_media_dhashes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_defaults(geom: UiGeometryConfig, owner_channels: Vec<String>) -> Self {
+        let media_dir = std::env::var("YUZU_DATA_DIR")
+            .map(|d| PathBuf::from(d).join("inbound_media"))
+            .unwrap_or_else(|_| PathBuf::from("/app/projects/wechat-auto/data/inbound_media"));
+        Self::new(Arc::new(TesseractOcrEngine::default()), geom, owner_channels, media_dir)
+    }
+
+    pub fn with_media_dir(
+        geom: UiGeometryConfig,
+        owner_channels: Vec<String>,
+        inbound_media_dir: PathBuf,
+    ) -> Self {
+        Self::new(
+            Arc::new(TesseractOcrEngine::default()),
+            geom,
+            owner_channels,
+            inbound_media_dir,
+        )
+    }
+
+    pub fn set_owner_channels<I, S>(&self, owners: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut guard = self.inner.owner_channels.write().expect("owner lock");
+        guard.clear();
+        for o in owners {
+            guard.insert(o.into());
+        }
+    }
+
+    fn extract_events_from_snapshot(
+        &self,
+        snap: &WeChatSnapshot,
+        from_unread_badge: bool,
+    ) -> Vec<CanonicalEvent> {
+        if snap.state != WeChatState::Ready || snap.skipped_idle_ocr || snap.active_chat_title.is_empty() {
+            return Vec::new();
+        }
+        let Some(canonical_target) = self.inner.match_whitelist_canonical(&snap.active_chat_title) else {
+            return Vec::new();
+        };
+
+        // Only self-chat (`文件传输助手`) shows owner's own input on the right side.
+        // Owner 1:1 DMs still show the owner's incoming messages on the left side!
+        let is_self_chat = is_self_chat_target(&canonical_target);
+
+        let mut baselines = self.seeded_baselines.lock().expect("baseline lock");
+        let mut media_seen = self.seen_media_dhashes.lock().expect("media dhash lock");
+        if !baselines.contains_key(&canonical_target) {
+            let mut set = HashSet::new();
+            let mut dhashes = Vec::new();
+            for m in &snap.messages {
+                let t = m.text.trim();
+                if !t.is_empty() && m.image_path.is_none() {
+                    set.insert(t.to_string());
+                }
+                if let Some(dh) = m.media_dhash {
+                    dhashes.push(dh);
+                }
+            }
+
+            // Recover pending unreplied incoming message(s) (text AND/OR stickers/images) on first scan:
+            // - Entered via unread red badge: recover the final contiguous left-side items.
+            // - Opened on startup/hot-upgrade: recover ONLY if strictly AFTER our last right-side reply.
+            let pending_items = if !is_self_chat {
+                collect_trailing_unreplied_left(&snap.messages, !from_unread_badge)
+            } else {
+                Vec::new()
+            };
+
+            if !pending_items.is_empty() {
+                info!(
+                    target = %canonical_target,
+                    seeded = set.len(),
+                    emitted_pending = pending_items.len(),
+                    from_unread_badge = from_unread_badge,
+                    "recovered pending incoming message(s) on initial scan"
+                );
+                baselines.insert(canonical_target.clone(), set);
+                media_seen.insert(canonical_target.clone(), dhashes);
+                let mut blocks = Vec::new();
+                for item in pending_items {
+                    let t = item.text.trim();
+                    if let Some(p) = item.image_path {
+                        blocks.push(ContentBlock::Image {
+                            local_path: PathBuf::from(p),
+                            caption: (!t.is_empty()).then(|| t.to_string()),
+                        });
+                    } else if !t.is_empty() {
+                        blocks.push(ContentBlock::Text { text: t.to_string() });
+                    }
+                }
+                return vec![CanonicalEvent {
+                    event_id: format!("wx-{}", Local::now().timestamp_millis()),
+                    channel_id: "wechat".into(),
+                    account_id: "default".into(),
+                    thread_id: canonical_target.clone(),
+                    thread_title: canonical_target.clone(),
+                    thread_kind: ThreadKind::Direct,
+                    sender_handle: canonical_target.clone(),
+                    sender_name: canonical_target,
+                    is_self: false,
+                    blocks,
+                    occurred_at: DriverRuntimeInner::now_str(),
+                }];
+            }
+
+            info!(target = %canonical_target, count = set.len(), "seeded WeChat driver baseline");
+            baselines.insert(canonical_target.clone(), set);
+            media_seen.insert(canonical_target, dhashes);
+            return Vec::new();
+        }
+
+        let seen = baselines.get_mut(&canonical_target).unwrap();
+        let seen_dh = media_seen.entry(canonical_target.clone()).or_default();
+        // Bottom-of-thread invariant: in non-self chats, a genuinely new incoming message
+        // (text OR sticker/image) ALWAYS appears strictly below our own last right-side reply.
+        let start_idx = if !is_self_chat {
+            snap.messages
+                .iter()
+                .rposition(|m| m.side == "right" && !m.text.trim().is_empty())
+                .map(|i| i + 1)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut new_items: Vec<&ChatMessage> = Vec::new();
+        for m in snap.messages.iter().skip(start_idx) {
+            let t = m.text.trim();
+            if t.is_empty() || m.side == "center" {
+                continue;
+            }
+            let eligible = if is_self_chat { true } else { m.side == "left" };
+            if !eligible {
+                continue;
+            }
+            if let Some(dh) = m.media_dhash {
+                // Animation-tolerant perceptual dedup (Hamming <= 10 bits catches animated GIF frames)
+                if seen_dh.iter().any(|&old| dhash_hamming(old, dh) <= 10) {
+                    continue;
+                }
+                seen_dh.push(dh);
+                if seen_dh.len() > 64 {
+                    seen_dh.drain(0..32);
+                }
+                new_items.push(m);
+            } else {
+                if is_ocr_jitter_duplicate(t, seen) {
+                    seen.insert(t.to_string());
+                    continue;
+                }
+                if seen.insert(t.to_string()) {
+                    new_items.push(m);
+                }
+            }
+        }
+
+        // Prevent unbounded baseline growth
+        if seen.len() > 256 {
+            let current: HashSet<String> = snap
+                .messages
+                .iter()
+                .filter(|m| m.image_path.is_none())
+                .map(|m| m.text.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            *seen = current;
+        }
+
+        if new_items.is_empty() {
+            return Vec::new();
+        }
+
+        let is_self_batch = new_items.iter().all(|m| m.side == "right");
+        let mut blocks = Vec::new();
+        for m in new_items {
+            let t = m.text.trim();
+            if let Some(ref p) = m.image_path {
+                blocks.push(ContentBlock::Image {
+                    local_path: PathBuf::from(p),
+                    caption: (!t.is_empty()).then(|| t.to_string()),
+                });
+            } else if !t.is_empty() {
+                blocks.push(ContentBlock::Text { text: t.to_string() });
+            }
+        }
+
+        vec![CanonicalEvent {
+            event_id: format!("wx-{}", Local::now().timestamp_millis()),
+            channel_id: "wechat".into(),
+            account_id: "default".into(),
+            thread_id: canonical_target.clone(),
+            thread_title: canonical_target.clone(),
+            thread_kind: ThreadKind::Direct,
+            sender_handle: canonical_target.clone(),
+            sender_name: canonical_target,
+            is_self: is_self_batch && is_self_chat,
+            blocks,
+            occurred_at: DriverRuntimeInner::now_str(),
+        }]
+    }
+
+    pub fn window_probe() -> Result<Option<WindowRect>> {
+        Ok(find_wechat_window()?.map(|(_, r)| r))
+    }
+}
+
+#[async_trait]
+impl ChannelDriver for WeChatDriver {
+    fn channel_id(&self) -> &str {
+        "wechat"
+    }
+
+    fn capabilities(&self) -> ChannelCapabilities {
+        ChannelCapabilities {
+            supports_multi_bubble: true,
+            supports_mentions: true,
+            supports_images: true,
+            supports_voice_transcribe: false,
+            supports_moments_or_feed: false,
+            supports_friend_requests: false,
+            max_single_message_chars: 100,
+            requires_human_pacing: true,
+        }
+    }
+
+    async fn health(&self) -> DriverHealth {
+        self.inner.last_health.read().expect("health lock").clone()
+    }
+
+    fn sync_whitelist(&self, allowed_threads: Vec<String>) {
+        let mut guard = self.inner.whitelist.write().expect("whitelist lock");
+        guard.clear();
+        for t in allowed_threads {
+            let trimmed = t.trim().to_string();
+            if !trimmed.is_empty() {
+                guard.insert(trimmed);
+            }
+        }
+    }
+
+    async fn visible_threads(&self) -> Vec<VisibleThreadSummary> {
+        self.inner
+            .visible_sidebar
+            .read()
+            .expect("sidebar lock")
+            .iter()
+            .map(|(s, _, _)| s.clone())
+            .collect()
+    }
+
+    async fn poll_events(&self) -> Result<Vec<CanonicalEvent>> {
+        let snap = self.actor.scan().await?;
+        let mut events = self.extract_events_from_snapshot(&snap, false);
+
+        // If left sidebar shows whitelisted unread red dots, click in and extract unread messages
+        if snap.state == WeChatState::Ready && !snap.unread_badges.is_empty() {
+            for &(cx, cy) in snap.unread_badges.iter().take(2) {
+                match self.actor.click_and_scan(cx, cy).await {
+                    Ok(sub_snap) => {
+                        let mut sub_events = self.extract_events_from_snapshot(&sub_snap, true);
+                        events.append(&mut sub_events);
+                    }
+                    Err(e) => {
+                        warn!(error = %e, x = cx, y = cy, "failed inspecting unread WeChat badge");
+                    }
+                }
+            }
+        }
+
+        Ok(events)
+    }
+
+    async fn execute(&self, intent: ActionIntent) -> Result<ActionReceipt> {
+        match intent {
+            ActionIntent::SendReply {
+                thread_title,
+                segments,
+                attachments,
+                ..
+            } => {
+                self.actor
+                    .atomic_send(thread_title, segments, attachments)
+                    .await
+            }
+            ActionIntent::SendAlert { title, body, attachment, .. } => {
+                // Route alert to first owner channel if whitelisted
+                let owner = self
+                    .inner
+                    .owner_channels
+                    .read()
+                    .expect("owner lock")
+                    .iter()
+                    .next()
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("未配置主人通道，无法通过微信发送告警"))?;
+                let mut atts = Vec::new();
+                if let Some(p) = attachment {
+                    atts.push(p);
+                }
+                self.actor
+                    .atomic_send(owner, vec![format!("[告警] {title}\n{body}")], atts)
+                    .await
+            }
+        }
+    }
+}
+
+/// Legacy compatibility helper alias if external callers reference `WeChatChannel`.
+pub type WeChatChannel = WeChatDriver;
+
+pub async fn send_meme_helper(path: &Path) -> bool {
+    path.exists()
+}
+
+/// Identifies WeChat's own self-chat (`文件传输助手`) where owner input appears on the right side.
+fn is_self_chat_target(target: &str) -> bool {
+    let t = target.trim();
+    t.contains("文件传输助手") || t.eq_ignore_ascii_case("file transfer")
+}
+
+/// Extracts the trailing contiguous run of non-empty `left`-side messages/media after the last
+/// `right`-side reply bubble/meme. When `require_prior_reply` is `true`, returns empty unless a
+/// `right`-side message exists before the trailing incoming items.
+fn collect_trailing_unreplied_left(
+    messages: &[ChatMessage],
+    require_prior_reply: bool,
+) -> Vec<ChatMessage> {
+    let last_right = messages
+        .iter()
+        .rposition(|m| m.side == "right" && !m.text.trim().is_empty());
+    if require_prior_reply && last_right.is_none() {
+        return Vec::new();
+    }
+    let start_idx = last_right.map(|i| i + 1).unwrap_or(0);
+    let mut out = Vec::new();
+    for m in messages.iter().skip(start_idx) {
+        let t = m.text.trim();
+        if t.is_empty() || m.side == "center" {
+            continue;
+        }
+        if m.side == "left" {
+            out.push(m.clone());
+        }
+    }
+    // Cap to the final 4 items so an unread badge never floods the model with old scrollback
+    if out.len() > 4 {
+        out.split_off(out.len() - 4)
+    } else {
+        out
+    }
+}
+
+/// Detects 1-2 character OCR jitter (e.g. dropping a single character when a bubble scrolls)
+/// against previously seen lines of length >= 5, without conflating short distinct replies.
+fn is_ocr_jitter_duplicate(candidate: &str, seen: &HashSet<String>) -> bool {
+    if seen.contains(candidate) {
+        return true;
+    }
+    let a: Vec<char> = candidate.chars().collect();
+    if a.len() < 5 {
+        return false;
+    }
+    for prev in seen {
+        let b: Vec<char> = prev.chars().collect();
+        if b.len() < 5 {
+            continue;
+        }
+        let max_len = a.len().max(b.len());
+        let min_len = a.len().min(b.len());
+        let max_edits = (min_len / 6).max(1).min(3);
+        if max_len - min_len > max_edits {
+            continue;
+        }
+        if levenshtein_chars(&a, &b) <= max_edits {
+            return true;
+        }
+    }
+    false
+}
+
+fn levenshtein_chars(a: &[char], b: &[char]) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(side: &str, text: &str) -> ChatMessage {
+        ChatMessage {
+            side: side.into(),
+            text: text.into(),
+            score: 0.95,
+            top: 0.0,
+            image_path: None,
+            media_dhash: None,
+        }
+    }
+
+    #[test]
+    fn ocr_jitter_dedup_catches_single_char_drop_without_merging_distinct_messages() {
+        let mut seen = HashSet::new();
+        seen.insert("前面出bug了，你先别急，我先帮你修复".to_string());
+        seen.insert("好的".to_string());
+
+        assert!(is_ocr_jitter_duplicate("前面出bug了，你先急，我先帮你修复", &seen));
+        assert!(!is_ocr_jitter_duplicate("好的，那我等你修好", &seen));
+        assert!(!is_ocr_jitter_duplicate("行吧", &seen));
+    }
+
+    #[test]
+    fn recovers_trailing_unreplied_left_after_restart_without_replaying_replied_or_untouched() {
+        // Active chat interrupted right after peer replied -> MUST recover trailing left line
+        let interrupted = vec![
+            msg("left", "你好"),
+            msg("right", "哈喽呀"),
+            msg("left", "我这是向你打招呼，你看不懂吗"),
+        ];
+        let rec_interrupted: Vec<String> = collect_trailing_unreplied_left(&interrupted, true)
+            .into_iter()
+            .map(|m| m.text)
+            .collect();
+        assert_eq!(rec_interrupted, vec!["我这是向你打招呼，你看不懂吗"]);
+
+        // Already replied (green bubble is last) -> MUST return empty
+        let replied = vec![
+            msg("left", "你好"),
+            msg("right", "【Mochi Agent】\n哈喽呀"),
+        ];
+        assert!(collect_trailing_unreplied_left(&replied, true).is_empty());
+
+        // Untouched chat with no prior right-side reply -> skipped on startup, recovered on unread badge
+        let untouched = vec![msg("left", "三天前的消息")];
+        assert!(collect_trailing_unreplied_left(&untouched, true).is_empty());
+        let rec_untouched: Vec<String> = collect_trailing_unreplied_left(&untouched, false)
+            .into_iter()
+            .map(|m| m.text)
+            .collect();
+        assert_eq!(rec_untouched, vec!["三天前的消息"]);
+    }
+}

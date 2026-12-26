@@ -1,0 +1,32 @@
+#!/usr/bin/with-contenv bash
+set -euo pipefail
+
+# 1. Ensure Mochi Agent OS runtime directories exist inside the isolated sandbox
+mkdir -p \
+  /app/data/brain/contacts \
+  /app/data/brain/daily \
+  /app/data/brain/skills \
+  /app/data/workspace/scratch \
+  /app/data/memes \
+  /app/data/inbound_media \
+  /app/logs \
+  /root/.gemini/antigravity-cli
+chmod 700 /root/.gemini/antigravity-cli
+
+# 2. Auto-seed the default reply skill on first boot if not already customized
+if [ ! -f /app/data/brain/skills/wechat-auto-reply/SKILL.md ] && [ -f /app/examples/brain/skills/wechat-auto-reply/SKILL.md ]; then
+  mkdir -p /app/data/brain/skills/wechat-auto-reply
+  cp /app/examples/brain/skills/wechat-auto-reply/SKILL.md /app/data/brain/skills/wechat-auto-reply/SKILL.md
+fi
+
+# 3. Ensure IPv4 preference (WSL2 / Docker bridge uses IPv4 internet)
+if ! grep -q "^precedence ::ffff:0:0/96  100" /etc/gai.conf 2>/dev/null; then
+  echo "precedence ::ffff:0:0/96  100" >> /etc/gai.conf
+fi
+
+# 4. Concise pre-flight summary (zero secrets)
+AGY_VER="not-installed"
+if command -v agy >/dev/null 2>&1; then
+  AGY_VER="$(agy --version 2>/dev/null | head -n1 || echo installed)"
+fi
+echo "[init-mochi-sandbox] ready | runtime=rust | agy=${AGY_VER} | provider=${LLM_PROVIDER:-auto} | display=${DISPLAY:-:1}"

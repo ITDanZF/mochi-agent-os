@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/yuzu-core",
+    "crates/yuzu-models",
+    "crates/yuzu-memory",
+    "crates/yuzu-skills",
+    "crates/yuzu-sandbox",
+    "crates/yuzu-channel-wechat",
+    "crates/yuzu-control-plane",
+    "crates/yuzu-daemon",
+]
+
+[workspace.package]
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+arc-swap = "1"
+secrecy = { version = "0.10", features = ["serde"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+axum = { version = "0.8", features = ["json"] }
+tower-http = { version = "0.6", features = ["trace", "cors"] }
+rust-embed = "8"
+rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ab_glyph = "0.2"
+base64 = "0.22"
+which = "7"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

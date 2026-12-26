@@ -1,0 +1,20 @@
+# Runtime state & secrets (NEVER commit!)
+.env
+.env.*
+!.env.example
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Rust build artifacts
+rust-agent/target/
+**/*.rs.bk
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

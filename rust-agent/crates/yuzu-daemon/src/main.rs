@@ -1,0 +1,1597 @@
+//! Mochi Personal Agent OS (`yuzu-agent` single binary):
+//! - Platform-agnostic microkernel (`ChannelDriver` pool + `CanonicalEvent` + `ActionIntent`)
+//! - Strict whitelist enforcement per channel
+//! - Mandatory Skill-driven LIVE generation for every reply (ZERO canned fallback templates)
+//! - 4-tier Gemini Neon difficulty routing (`low` / `medium` / `high` / `xhigh`)
+//! - Compile-time CaMeL Trust Zone isolation (`OwnerZone` vs `UntrustedZone`)
+//! - Driver #1: `WeChatDriver` (Single-Writer `UiActor` + unread red-dot scan + anti-misroute guard)
+
+use anyhow::{Context, Result};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+use yuzu_channel_wechat::{generate_meme_card, WeChatDriver};
+use yuzu_control_plane::{build_router, ControlPlaneState};
+use yuzu_core::{
+    append_ai_tag, classify_tier, detect_sensitive_intent, parse_llm_reply_json,
+    trust::classify_trust_zone, ActionIntent, CanonicalEvent, ChannelDriver, ConfigStore,
+    ContextCompiler, DriverStatus, IncomingTurn, MonitorTarget, OwnerZone, PersonaEngine,
+    RouteTier, TrustContext, TrustZoneKind, UntrustedData, UntrustedZone,
+};
+use yuzu_memory::BrainMemoryStore;
+use yuzu_models::{ModelRequest, ModelRuntimeManager};
+use yuzu_sandbox::SandboxExecutor;
+use yuzu_skills::SkillRegistry;
+
+#[derive(Debug, Clone)]
+struct LaneEvent {
+    trace_id: String,
+    dedup_hash: String,
+    channel_id: String,
+    target: MonitorTarget,
+    text: String,
+    image_paths: Vec<String>,
+    senders: Vec<String>,
+}
+
+struct LaneDispatcher {
+    lanes: tokio::sync::Mutex<HashMap<String, mpsc::Sender<LaneEvent>>>,
+    drivers: Arc<HashMap<String, Arc<dyn ChannelDriver>>>,
+    state: Arc<ControlPlaneState>,
+    sandbox: Arc<SandboxExecutor>,
+    cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    cancel: CancellationToken,
+}
+
+impl LaneDispatcher {
+    fn new(
+        drivers: Arc<HashMap<String, Arc<dyn ChannelDriver>>>,
+        state: Arc<ControlPlaneState>,
+        sandbox: Arc<SandboxExecutor>,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            lanes: tokio::sync::Mutex::new(HashMap::new()),
+            drivers,
+            state,
+            sandbox,
+            cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            cancel,
+        }
+    }
+
+    fn try_claim_in_flight(&self, key: &str) -> bool {
+        self.in_flight
+            .lock()
+            .expect("in_flight lock")
+            .insert(key.to_string())
+    }
+
+    fn release_in_flight(&self, key: &str) {
+        self.in_flight.lock().expect("in_flight lock").remove(key);
+    }
+
+    async fn dispatch(&self, ev: LaneEvent) {
+        let lane_key = format!("{}::{}", ev.channel_id, ev.target.name);
+        let mut guard = self.lanes.lock().await;
+        let tx = guard
+            .entry(lane_key.clone())
+            .or_insert_with(|| {
+                let (tx, mut rx) = mpsc::channel::<LaneEvent>(32);
+                let drivers = self.drivers.clone();
+                let state = self.state.clone();
+                let sandbox = self.sandbox.clone();
+                let cooldowns = self.cooldowns.clone();
+                let in_flight = self.in_flight.clone();
+                let cancel = self.cancel.clone();
+                let lane_name = lane_key.clone();
+                tokio::spawn(async move {
+                    info!(lane = %lane_name, "spawned serial session lane");
+                    loop {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            maybe_ev = rx.recv() => {
+                                let Some(item) = maybe_ev else { break };
+                                let flight_key = format!("{}::{}", item.channel_id, item.dedup_hash);
+                                if let Some(driver) = drivers.get(&item.channel_id) {
+                                    handle_lane_event(&state, driver, &sandbox, &cooldowns, item).await;
+                                } else {
+                                    warn!(channel = %item.channel_id, "no registered driver for lane event");
+                                }
+                                in_flight.lock().expect("in_flight lock").remove(&flight_key);
+                            }
+                        }
+                    }
+                });
+                tx
+            })
+            .clone();
+        drop(guard);
+        let flight_key = format!("{}::{}", ev.channel_id, ev.dedup_hash);
+        if let Err(e) = tx.try_send(ev) {
+            self.release_in_flight(&flight_key);
+            warn!(error = %e, "session lane backpressure dropped duplicate event");
+        }
+    }
+}
+
+/// Identifies our own bot/system output in Owner self-chat (`文件传输助手`) so we never self-loop.
+fn is_bot_reply_text(text: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "【Mochi Agent】",
+        "【DeepSeek - Mochi】",
+        "【Gemini - Mochi】",
+        "【OpenAI - Mochi】",
+        "【Claude - Mochi】",
+        "【Mochi",
+        "【Gemini",
+        "自动回复]",
+        "离线兜底]",
+        "[Mochi",
+        "[Neon -",
+        "[Gemini",
+        "[DeepSeek",
+        "[AI -",
+        "[Claude",
+        "Mochi 主人指令列表",
+        "Mochi 运行状态",
+        "已写入长期记忆",
+        "检索结果：",
+        "未检索到包含",
+        "沙箱执行完成",
+        "沙箱执行被拦截",
+        "已发现工作区技能",
+        "全局模式已切换",
+        "当前白名单",
+        "已加入白名单",
+        "已从白名单移除",
+        "已设置我的微信昵称",
+        "实时生成失败：",
+    ];
+    MARKERS.iter().any(|m| text.contains(m))
+}
+
+async fn handle_lane_event(
+    state: &Arc<ControlPlaneState>,
+    driver: &Arc<dyn ChannelDriver>,
+    sandbox: &Arc<SandboxExecutor>,
+    cooldowns: &Arc<Mutex<HashMap<String, Instant>>>,
+    ev: LaneEvent,
+) {
+    let cfg = state.config_store.get();
+    let trace_id = ev.trace_id.clone();
+    let zone = classify_trust_zone(&ev.target.name, &ev.target.chat_type, &cfg.owner_channels);
+
+    let _ = state
+        .memory
+        .record_message(&ev.channel_id, &ev.target.name, "in", &ev.target.name, &ev.text);
+
+    state.memory.add_trace_event(
+        &ev.channel_id,
+        &trace_id,
+        "info",
+        "route",
+        &ev.target.name,
+        &format!(
+            "进入会话队列：信任域={:?}，模式={} / 全局={}",
+            zone, ev.target.reply_mode, cfg.global_mode
+        ),
+        &serde_json::json!({
+            "zone": format!("{zone:?}"),
+            "chat_type": ev.target.chat_type,
+            "reply_mode": ev.target.reply_mode,
+            "global_mode": cfg.global_mode,
+            "trigger_mode": ev.target.trigger_mode,
+        })
+        .to_string(),
+    );
+
+    match zone {
+        TrustZoneKind::OwnerZone => {
+            let ctx = TrustContext::<OwnerZone>::owner(&trace_id, &ev.channel_id, &ev.target.name, "owner");
+            handle_owner_zone_turn(&ctx, state, driver, sandbox, ev).await;
+        }
+        TrustZoneKind::UntrustedZone => {
+            // Enforce per-target cooldown in UntrustedZone to protect account safety
+            let cd_key = format!("{}::{}", ev.channel_id, ev.target.name);
+            if ev.target.cooldown_seconds > 0 {
+                let mut map = cooldowns.lock().expect("cooldown lock");
+                if let Some(prev) = map.get(&cd_key) {
+                    let elapsed = prev.elapsed().as_secs();
+                    if elapsed < ev.target.cooldown_seconds {
+                        info!(
+                            channel = %ev.channel_id,
+                            target = %ev.target.name,
+                            cooldown_s = ev.target.cooldown_seconds,
+                            "cooldown active, skipping burst reply"
+                        );
+                        state.memory.add_trace_event(
+                            &ev.channel_id,
+                            &trace_id,
+                            "warn",
+                            "route",
+                            &ev.target.name,
+                            &format!(
+                                "触发冷却跳过（距上次 {}s < 冷却阈值 {}s）",
+                                elapsed, ev.target.cooldown_seconds
+                            ),
+                            &serde_json::json!({"elapsed_s": elapsed, "cooldown_s": ev.target.cooldown_seconds}).to_string(),
+                        );
+                        let _ = state.memory.mark_seen(&ev.channel_id, &ev.dedup_hash, &ev.target.name);
+                        return;
+                    }
+                }
+                map.insert(cd_key, Instant::now());
+            }
+
+            // Compile-time CaMeL isolation: `sandbox` is NOT passed into the untrusted handler!
+            let ctx = TrustContext::<UntrustedZone>::untrusted(
+                &trace_id,
+                &ev.channel_id,
+                &ev.target.name,
+                "peer",
+            );
+            handle_untrusted_zone_turn(&ctx, state, driver, ev).await;
+        }
+    }
+}
+
+/// Zone 0 (Owner Privileged Domain): deterministic OS control commands + Skill-driven live replies.
+async fn handle_owner_zone_turn(
+    ctx: &TrustContext<OwnerZone>,
+    state: &Arc<ControlPlaneState>,
+    driver: &Arc<dyn ChannelDriver>,
+    sandbox: &Arc<SandboxExecutor>,
+    ev: LaneEvent,
+) {
+    let trimmed = ev.text.trim();
+    let cfg = state.config_store.get();
+    let tag = if cfg.default_ai_tag.is_empty() {
+        "【Mochi Agent】".to_string()
+    } else {
+        cfg.default_ai_tag.clone()
+    };
+
+    let send_owner_reply = |msg: String| {
+        let channel_id = ev.channel_id.clone();
+        let target_name = ev.target.name.clone();
+        let dedup_hash = ev.dedup_hash.clone();
+        let driver = driver.clone();
+        let memory = state.memory.clone();
+        async move {
+            let _ = memory.record_message(&channel_id, &target_name, "out", "Mochi", &msg);
+            let intent = ActionIntent::SendReply {
+                thread_id: target_name.clone(),
+                thread_title: target_name.clone(),
+                segments: vec![msg],
+                mentions: Vec::new(),
+                attachments: Vec::new(),
+                ai_tag: None,
+            };
+            match driver.execute(intent).await {
+                Ok(_) => {
+                    let _ = memory.mark_seen(&channel_id, &dedup_hash, &target_name);
+                }
+                Err(e) => {
+                    warn!(error = %e, target = %target_name, "failed replying in OwnerZone");
+                }
+            }
+        }
+    };
+
+    if trimmed == "/help" || trimmed == "帮助" || trimmed == "Mochi帮助" {
+        let help = format!(
+            "Mochi 主人指令列表（Mochi Agent OS · Zone 0）：\n\
+             • /status — 查看激活模型、驱动状态、默认技能与记忆统计\n\
+             • /remember <内容> 或 记住：<内容> — 写入 MEMORY.md\n\
+             • /search <关键词> — 全文检索历史记录\n\
+             • /skills — 查看已加载的技能清单\n\
+             • /exec <命令> — Landlock 隔离工作区执行\n\
+             • /mode auto|draft|observe — 切换外部白名单会话模式\n\
+             • /whitelist — 查看当前白名单列表\n\
+             • /add_dm <好友名> — 添加私聊白名单（自动回复）\n\
+             • /add_group <群名> — 添加群聊白名单（仅 @我 回复）\n\
+             • /del <名称> — 从白名单移除\n\
+             • /myname <微信昵称> — 设置你的微信昵称用于群聊 @我 匹配\n\
+             • 直接发「Mochi ...」或「/mochi ...」即可实时调用模型按难度生成回复\n\
+             [{tag}]"
+        );
+        send_owner_reply(help).await;
+        return;
+    }
+
+    if trimmed == "/status" {
+        let snap = state.model_manager.active_snapshot();
+        let stats = state.memory.stats();
+        let drivers = state.drivers.read().expect("drivers lock").clone();
+        let drv_summary: Vec<String> = drivers
+            .values()
+            .map(|d| format!("{}:{:?}", d.channel_id, d.status))
+            .collect();
+        let msg = format!(
+            "Mochi 运行状态（Mochi Agent OS · Rust）：\n\
+             • 激活模型：{}（Epoch #{} · 实时生成模式）\n\
+             • 已挂载驱动：{}\n\
+             • 默认回复技能：{}\n\
+             • 外部模式：{} ｜ 心跳：{} 次\n\
+             • 历史消息：{} 条 ｜ 技能总数：{} 个\n\
+             [{tag}]",
+            snap.provider_id,
+            snap.epoch,
+            drv_summary.join(", "),
+            cfg.default_reply_skill,
+            cfg.global_mode,
+            state.heartbeat_count.load(Ordering::Relaxed),
+            stats.total_messages,
+            state.skills.list().len(),
+        );
+        send_owner_reply(msg).await;
+        return;
+    }
+
+    if trimmed == "/skills" {
+        let names: Vec<String> = state.skills.list().into_iter().map(|s| s.name).collect();
+        let msg = format!(
+            "已发现工作区技能（共 {} 个，当前默认回复技能：{}）：\n{}\n[{tag}]",
+            names.len(),
+            cfg.default_reply_skill,
+            if names.is_empty() { "（暂无）".into() } else { names.join("、") }
+        );
+        send_owner_reply(msg).await;
+        return;
+    }
+
+    if trimmed == "/whitelist" {
+        let lines: Vec<String> = cfg
+            .targets
+            .iter()
+            .map(|t| {
+                format!(
+                    "• {} [{}] {} / {}",
+                    t.name,
+                    if t.chat_type == "group" { "群聊" } else { "私聊" },
+                    if t.enabled { &t.reply_mode } else { "已停用" },
+                    if t.trigger_mode == "all" { "全回" } else { "仅@我/关键词" }
+                )
+            })
+            .collect();
+        let msg = format!(
+            "当前白名单（全局总闸：{} ｜ 我的昵称：{}）：\n{}\n[{tag}]",
+            cfg.global_mode,
+            if cfg.self_wechat_name.is_empty() { "未设置" } else { &cfg.self_wechat_name },
+            lines.join("\n")
+        );
+        send_owner_reply(msg).await;
+        return;
+    }
+
+    if let Some(nick) = trimmed.strip_prefix("/myname ") {
+        let clean = nick.trim().to_string();
+        if !clean.is_empty() {
+            let _ = state.config_store.update(|c| c.self_wechat_name = clean.clone());
+            send_owner_reply(format!("已设置我的微信昵称：{clean}（群聊将自动识别 @{clean}） [{tag}]")).await;
+            return;
+        }
+    }
+
+    if let Some(dm_name) = trimmed.strip_prefix("/add_dm ") {
+        let name = dm_name.trim().to_string();
+        if !name.is_empty() {
+            let _ = state.config_store.update(|c| {
+                let item = MonitorTarget {
+                    name: name.clone(),
+                    channel_id: "wechat".into(),
+                    chat_type: "user".into(),
+                    enabled: true,
+                    reply_mode: "auto".into(),
+                    trigger_mode: "all".into(),
+                    triggers: Vec::new(),
+                    important_keywords: vec!["重要".into(), "救命".into()],
+                    cooldown_seconds: 6,
+                    custom_note: "私聊白名单好友".into(),
+                    skill_name: String::new(),
+                    model_policy: "balanced".into(),
+                    ai_tag: c.default_ai_tag.clone(),
+                    multi_bubble: true,
+                    enable_mentions: false,
+                    enable_memes: true,
+                    enable_scroll_catchup: true,
+                    introduced: false,
+                };
+                if let Some(ex) = c.targets.iter_mut().find(|t| t.name == name) {
+                    *ex = item;
+                } else {
+                    c.targets.push(item);
+                }
+            });
+            send_owner_reply(format!("已加入白名单（私聊全自动）：{name} [{tag}]")).await;
+            return;
+        }
+    }
+
+    if let Some(grp_name) = trimmed.strip_prefix("/add_group ") {
+        let name = grp_name.trim().to_string();
+        if !name.is_empty() {
+            let _ = state.config_store.update(|c| {
+                let mut triggers = vec!["@Mochi".to_string(), "Mochi".to_string()];
+                if !c.self_wechat_name.trim().is_empty() {
+                    triggers.insert(0, format!("@{}", c.self_wechat_name.trim()));
+                }
+                let item = MonitorTarget {
+                    name: name.clone(),
+                    channel_id: "wechat".into(),
+                    chat_type: "group".into(),
+                    enabled: true,
+                    reply_mode: "auto".into(),
+                    trigger_mode: "keyword".into(),
+                    triggers,
+                    important_keywords: vec!["@所有人".into(), "重要".into(), "通知".into()],
+                    cooldown_seconds: 10,
+                    custom_note: "群聊白名单（仅@我回复）".into(),
+                    skill_name: String::new(),
+                    model_policy: "balanced".into(),
+                    ai_tag: c.default_ai_tag.clone(),
+                    multi_bubble: true,
+                    enable_mentions: true,
+                    enable_memes: true,
+                    enable_scroll_catchup: true,
+                    introduced: false,
+                };
+                if let Some(ex) = c.targets.iter_mut().find(|t| t.name == name) {
+                    *ex = item;
+                } else {
+                    c.targets.push(item);
+                }
+            });
+            send_owner_reply(format!("已加入白名单（群聊仅 @我 回复）：{name} [{tag}]")).await;
+            return;
+        }
+    }
+
+    if let Some(del_name) = trimmed.strip_prefix("/del ") {
+        let name = del_name.trim().to_string();
+        if !name.is_empty() && !cfg.owner_channels.iter().any(|o| o == &name) {
+            let _ = state.config_store.update(|c| c.targets.retain(|t| t.name != name));
+            send_owner_reply(format!("已从白名单移除：{name} [{tag}]")).await;
+            return;
+        }
+    }
+
+    if let Some(mode_raw) = trimmed.strip_prefix("/mode ") {
+        let m = mode_raw.trim().to_lowercase();
+        if m == "auto" || m == "draft" || m == "observe" {
+            let _ = state.config_store.update(|c| c.global_mode = m.clone());
+            send_owner_reply(format!("全局模式已切换为：{m} [{tag}]")).await;
+        } else {
+            send_owner_reply(format!("未知模式 `{m}`，可选：auto / draft / observe [{tag}]")).await;
+        }
+        return;
+    }
+
+    if let Some(fact) = trimmed
+        .strip_prefix("/remember ")
+        .or_else(|| trimmed.strip_prefix("记住："))
+        .or_else(|| trimmed.strip_prefix("记住:"))
+    {
+        let _ = state.memory.append_memory_fact(ctx, fact);
+        send_owner_reply(format!("已写入长期记忆 MEMORY.md：{} [{tag}]", fact.trim())).await;
+        return;
+    }
+
+    if let Some(query) = trimmed.strip_prefix("/search ") {
+        let hits = state.memory.search_messages_fts(query.trim(), 5).unwrap_or_default();
+        let body = if hits.is_empty() {
+            format!("未检索到包含「{}」的历史记录 [{tag}]", query.trim())
+        } else {
+            let lines: Vec<String> = hits
+                .iter()
+                .map(|m| format!("[{} {}:{}] {}", m.created_at, m.channel_id, m.target, m.content))
+                .collect();
+            format!("检索结果：\n{}\n[{tag}]", lines.join("\n"))
+        };
+        send_owner_reply(body).await;
+        return;
+    }
+
+    if let Some(cmd_line) = trimmed.strip_prefix("/exec ") {
+        let mut parts = cmd_line.split_whitespace();
+        if let Some(prog) = parts.next() {
+            let args: Vec<String> = parts.map(ToString::to_string).collect();
+            let msg = match sandbox.run_scoped(ctx, prog, &args).await {
+                Ok(out) => format!("沙箱执行完成：\n{} [{tag}]", out.summary),
+                Err(e) => format!("沙箱执行被拦截：{e} [{tag}]"),
+            };
+            send_owner_reply(msg).await;
+            return;
+        }
+    }
+
+    // All conversational turns MUST be generated live according to the active Skill & Neon difficulty
+    run_live_skill_reply(TrustZoneKind::OwnerZone, state, driver, ev, true).await;
+}
+
+/// Zone 1 (Quarantined Whitelisted Group/Friend Domain):
+/// Physically cannot receive `SandboxExecutor` or write Owner memory.
+async fn handle_untrusted_zone_turn(
+    _ctx: &TrustContext<UntrustedZone>,
+    state: &Arc<ControlPlaneState>,
+    driver: &Arc<dyn ChannelDriver>,
+    ev: LaneEvent,
+) {
+    if let Some(reason) = detect_sensitive_intent(&ev.text) {
+        state.memory.add_trace_event(
+            &ev.channel_id,
+            &ev.trace_id,
+            "warn",
+            "l3_guard",
+            &ev.target.name,
+            &reason,
+            &serde_json::json!({"text": ev.text}).to_string(),
+        );
+        warn!(target = %ev.target.name, reason = %reason, "L3 sensitive guard blocked reply");
+        let _ = state.memory.mark_seen(&ev.channel_id, &ev.dedup_hash, &ev.target.name);
+        return;
+    }
+    let cfg = state.config_store.get();
+    let allow_send = ev.target.reply_mode == "auto" && cfg.global_mode == "auto";
+    run_live_skill_reply(TrustZoneKind::UntrustedZone, state, driver, ev, allow_send).await;
+}
+
+/// Builds a 3rd-person global panoramic view strictly for `OwnerZone` turns.
+async fn build_owner_global_overview(
+    state: &Arc<ControlPlaneState>,
+    driver: &Arc<dyn ChannelDriver>,
+    current_target: &str,
+) -> String {
+    let cfg = state.config_store.get();
+    let visible = driver.visible_threads().await;
+    let mut out = String::with_capacity(1024);
+
+    out.push_str("【微信左侧实时可见会话列表】\n");
+    if visible.is_empty() {
+        out.push_str("（暂无侧边栏快照）\n");
+    } else {
+        for v in visible.iter().take(9) {
+            let unread = if v.has_unread { " [未读红点]" } else { "" };
+            let cur = if v.title.replace(' ', "") == current_target.replace(' ', "") {
+                " [当前窗口]"
+            } else {
+                ""
+            };
+            if v.preview.is_empty() {
+                out.push_str(&format!("• {}{}{}\n", v.title, unread, cur));
+            } else {
+                out.push_str(&format!("• {}{}{} — {}\n", v.title, unread, cur, v.preview));
+            }
+        }
+    }
+
+    out.push_str("\n【当前白名单配置】\n");
+    for t in &cfg.targets {
+        out.push_str(&format!(
+            "• {} [{}] {} / {}\n",
+            t.name,
+            if t.chat_type == "group" { "群聊" } else { "私聊" },
+            if t.enabled { &t.reply_mode } else { "已停用" },
+            if t.trigger_mode == "all" { "全回" } else { "仅@我/关键词" }
+        ));
+    }
+
+    let summaries = state.memory.recent_cross_thread_summary(6);
+    if !summaries.is_empty() {
+        out.push_str("\n【近期跨会话动态】\n");
+        for line in summaries {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn is_self_chat_name(target: &str) -> bool {
+    let t = target.trim();
+    t.contains("文件传输助手") || t.eq_ignore_ascii_case("file transfer")
+}
+
+/// Mandatory Skill-driven LIVE model generation with 4-tier Gemini Neon difficulty routing.
+/// NEVER falls back to hardcoded canned templates on error.
+async fn run_live_skill_reply(
+    zone: TrustZoneKind,
+    state: &Arc<ControlPlaneState>,
+    driver: &Arc<dyn ChannelDriver>,
+    ev: LaneEvent,
+    allow_send: bool,
+) {
+    let cfg = state.config_store.get();
+    let snap = state.model_manager.active_snapshot();
+    let tid = &ev.trace_id;
+
+    // 1. Mandatory Skill activation (full SKILL.md body)
+    let skill = match state.skills.resolve_reply_skill(
+        &ev.target.skill_name,
+        &cfg.default_reply_skill,
+        zone,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            error!(target = %ev.target.name, error = %e, "required reply skill unavailable; aborting reply");
+            state.memory.add_trace_event(
+                &ev.channel_id,
+                tid,
+                "error",
+                "skill",
+                &ev.target.name,
+                &format!("技能加载失败：{e}"),
+                "{}",
+            );
+            return;
+        }
+    };
+
+    // 2. Classify question difficulty -> Neon Low / Medium / High / XHigh
+    let ai_tag = if ev.target.ai_tag.is_empty() {
+        cfg.default_ai_tag.clone()
+    } else {
+        ev.target.ai_tag.clone()
+    };
+    // Only genuine urgent/fault keywords force High priority; normal mentions should NOT force High!
+    const URGENT_KEYWORDS: &[&str] = &["救命", "紧急", "故障", "崩溃", "线上事故"];
+    let turn = IncomingTurn {
+        target_name: ev.target.name.clone(),
+        chat_type: ev.target.chat_type.clone(),
+        text: ev.text.clone(),
+        senders: ev.senders.clone(),
+        has_image: !ev.image_paths.is_empty(),
+        is_high_priority: URGENT_KEYWORDS.iter().any(|k| ev.text.contains(k)),
+        ai_tag: ai_tag.clone(),
+        enable_memes: ev.target.enable_memes,
+        multi_bubble: ev.target.multi_bubble,
+    };
+    let tier = classify_tier(&turn, snap.enable_tiered_routing).apply_policy(&ev.target.model_policy);
+
+    // 3. Compile trust-zone-isolated prompt with Persona SSOT + Active Skill full body
+    let soul_ssot = state.persona.compile_soul_prompt("wechat-auto");
+    let mut mem_snap = state.memory.load_snapshot(
+        zone,
+        &soul_ssot,
+        &ev.target.name,
+        skill.name.clone(),
+        skill.body.clone(),
+        state.skills.render_frontmatter_catalog(),
+        cfg.persona_extra_prompt.clone(),
+    );
+    if zone == TrustZoneKind::OwnerZone {
+        mem_snap.global_overview = Some(
+            build_owner_global_overview(state, driver, &ev.target.name).await,
+        );
+    }
+    let recent = state
+        .memory
+        .recent_turns(&ev.channel_id, &ev.target.name, tier.history_window())
+        .unwrap_or_default();
+
+    state.memory.add_trace_event(
+        &ev.channel_id,
+        tid,
+        "info",
+        "skill",
+        &ev.target.name,
+        &format!(
+            "已激活技能 `{}`，定级 {}（策略={}，携带 {} 轮记忆），调用 {}",
+            skill.name,
+            tier.as_str(),
+            ev.target.model_policy,
+            recent.len(),
+            snap.provider_id
+        ),
+        &serde_json::json!({
+            "skill": skill.name,
+            "tier": tier.as_str(),
+            "effort": tier.effort_str(),
+            "model_policy": ev.target.model_policy,
+            "provider": snap.provider_id,
+            "history_turns": recent.len(),
+            "char_len": ev.text.chars().count(),
+        })
+        .to_string(),
+    );
+
+    let compiled = state.compiler.compile(
+        zone,
+        &mem_snap,
+        &ev.channel_id,
+        &ev.target.name,
+        &ev.target.chat_type,
+        &ev.target.custom_note,
+        &recent,
+        &UntrustedData::new(
+            format!("{}:{}:{}", ev.channel_id, ev.target.chat_type, ev.target.name),
+            &ev.text,
+        ),
+        snap.capabilities.supports_vision,
+        tier,
+        &ai_tag,
+    );
+
+    // 4. Live model generation (NO canned/offline fallback)
+    let req = ModelRequest {
+        system_prompt: compiled.system_prompt,
+        user_prompt: compiled.user_prompt,
+        tier,
+        timeout_secs: snap.profile.smart_timeout,
+        temperature: snap.profile.temperature,
+        max_tokens: snap.profile.max_tokens,
+        image_paths: ev.image_paths.clone(),
+    };
+    let resp = match state.model_manager.invoke(req).await {
+        Ok(r) => r,
+        Err(e) => {
+            error!(
+                channel = %ev.channel_id,
+                target = %ev.target.name,
+                provider = %snap.provider_id,
+                tier = %tier.as_str(),
+                error = %e,
+                "live model generation failed; refusing canned fallback"
+            );
+            state.memory.add_trace_event(
+                &ev.channel_id,
+                tid,
+                "error",
+                "llm",
+                &ev.target.name,
+                &format!("模型实时生成失败（{} / {}）：{e}", snap.provider_id, tier.as_str()),
+                &serde_json::json!({"provider": snap.provider_id, "tier": tier.as_str(), "error": e.to_string()}).to_string(),
+            );
+            if zone == TrustZoneKind::OwnerZone && allow_send {
+                let err_msg = format!(
+                    "实时生成失败：{e}\n请前往 http://127.0.0.1:18765/ 检查 Neon (agy) 登录态或激活在线模型。"
+                );
+                let _ = driver
+                    .execute(ActionIntent::SendReply {
+                        thread_id: ev.target.name.clone(),
+                        thread_title: ev.target.name.clone(),
+                        segments: vec![err_msg],
+                        mentions: Vec::new(),
+                        attachments: Vec::new(),
+                        ai_tag: None,
+                    })
+                    .await;
+            }
+            return;
+        }
+    };
+
+    state.memory.add_trace_event(
+        &ev.channel_id,
+        tid,
+        "info",
+        "llm",
+        &ev.target.name,
+        &format!(
+            "模型返回成功：{}（effort={}，耗时 {}ms）",
+            resp.model_name, resp.effort, resp.latency_ms
+        ),
+        &serde_json::json!({
+            "provider": resp.provider_id,
+            "model": resp.model_name,
+            "effort": resp.effort,
+            "latency_ms": resp.latency_ms,
+            "raw_preview": resp.text.chars().take(240).collect::<String>(),
+        })
+        .to_string(),
+    );
+
+    let mut plan = match parse_llm_reply_json(
+        &resp.text,
+        &turn,
+        tier,
+        format!("{}:{}", resp.provider_id, resp.model_name),
+        skill.name.clone(),
+        resp.latency_ms,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(target = %ev.target.name, error = %e, "failed parsing live model output");
+            state.memory.add_trace_event(
+                &ev.channel_id,
+                tid,
+                "error",
+                "llm",
+                &ev.target.name,
+                &format!("模型输出解析失败：{e}"),
+                &serde_json::json!({"raw": resp.text.chars().take(240).collect::<String>()}).to_string(),
+            );
+            return;
+        }
+    };
+
+    // 4b. 1-hop Self-Escalation: if a lightweight Helium/Flash reply explicitly marks
+    // `"escalate": true` and target policy permits flagship escalation, silently upgrade once to T3-high (Neon).
+    if plan.escalate
+        && matches!(tier, RouteTier::Low | RouteTier::Medium)
+        && ev.target.model_policy != "economy"
+    {
+        let esc_tier = RouteTier::High;
+        state.memory.add_trace_event(
+            &ev.channel_id,
+            tid,
+            "info",
+            "skill",
+            &ev.target.name,
+            &format!(
+                "轻量模型（{}）自省申请升档 → 自动切至 {} 重新生成",
+                resp.model_name,
+                esc_tier.as_str()
+            ),
+            &serde_json::json!({"from_model": resp.model_name, "to_tier": esc_tier.as_str()}).to_string(),
+        );
+        let esc_recent = state
+            .memory
+            .recent_turns(&ev.channel_id, &ev.target.name, esc_tier.history_window())
+            .unwrap_or_default();
+        let esc_compiled = state.compiler.compile(
+            zone,
+            &mem_snap,
+            &ev.channel_id,
+            &ev.target.name,
+            &ev.target.chat_type,
+            &ev.target.custom_note,
+            &esc_recent,
+            &UntrustedData::new(
+                format!("{}:{}:{}", ev.channel_id, ev.target.chat_type, ev.target.name),
+                &ev.text,
+            ),
+            snap.capabilities.supports_vision,
+            esc_tier,
+            &ai_tag,
+        );
+        let esc_req = ModelRequest {
+            system_prompt: esc_compiled.system_prompt,
+            user_prompt: esc_compiled.user_prompt,
+            tier: esc_tier,
+            timeout_secs: snap.profile.smart_timeout,
+            temperature: snap.profile.temperature,
+            max_tokens: snap.profile.max_tokens,
+            image_paths: ev.image_paths.clone(),
+        };
+        if let Ok(esc_resp) = state.model_manager.invoke(esc_req).await {
+            if let Ok(esc_plan) = parse_llm_reply_json(
+                &esc_resp.text,
+                &turn,
+                esc_tier,
+                format!("{}:{}", esc_resp.provider_id, esc_resp.model_name),
+                skill.name.clone(),
+                resp.latency_ms + esc_resp.latency_ms,
+            ) {
+                state.memory.add_trace_event(
+                    &ev.channel_id,
+                    tid,
+                    "info",
+                    "llm",
+                    &ev.target.name,
+                    &format!(
+                        "自省升档返回成功：{}（effort={}，耗时 {}ms）",
+                        esc_resp.model_name, esc_resp.effort, esc_resp.latency_ms
+                    ),
+                    &serde_json::json!({
+                        "provider": esc_resp.provider_id,
+                        "model": esc_resp.model_name,
+                        "effort": esc_resp.effort,
+                        "latency_ms": esc_resp.latency_ms,
+                        "escalated": true,
+                    })
+                    .to_string(),
+                );
+                plan = esc_plan;
+            }
+        }
+    }
+
+    // 5. Post-generation Persona & Leak Quality Gate
+    let checked = match state.persona.inspect_outbound_bubbles(
+        &plan.bubbles,
+        "wechat-auto",
+        zone == TrustZoneKind::UntrustedZone,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            error!(target = %ev.target.name, error = %e, "persona/security quality gate blocked outbound reply");
+            state.memory.add_trace_event(
+                &ev.channel_id,
+                tid,
+                "error",
+                "gate",
+                &ev.target.name,
+                &format!("人设/安全质检拦截：{e}"),
+                "{}",
+            );
+            return;
+        }
+    };
+    state.memory.add_trace_event(
+        &ev.channel_id,
+        tid,
+        if checked.warnings.is_empty() { "info" } else { "warn" },
+        "gate",
+        &ev.target.name,
+        &format!(
+            "质检通过（{} 条气泡，{} 条清洗提示）：{}",
+            checked.sanitized_bubbles.len(),
+            checked.warnings.len(),
+            checked.sanitized_bubbles.join(" | ")
+        ),
+        &serde_json::json!({
+            "bubbles": checked.sanitized_bubbles,
+            "warnings": checked.warnings,
+            "meme_text": plan.meme_text,
+        })
+        .to_string(),
+    );
+
+    let mut owner_bubbles = checked.sanitized_bubbles.clone();
+
+    // 5b. OwnerZone-ONLY Cross-Session Action Dispatch (3rd-person orchestration!)
+    if zone == TrustZoneKind::OwnerZone && allow_send && !plan.cross_actions.is_empty() {
+        let mut cross_failures: Vec<String> = Vec::new();
+        for act in &plan.cross_actions {
+            let target_name = act.target.trim().to_string();
+            if target_name.is_empty() || target_name == ev.target.name {
+                continue;
+            }
+            let is_group = act.chat_type != "user";
+            if act.ensure_whitelist {
+                let updated = state.config_store.update(|c| {
+                    let mut triggers = vec!["@Mochi".to_string(), "Mochi".to_string()];
+                    if !c.self_wechat_name.trim().is_empty() {
+                        triggers.insert(0, format!("@{}", c.self_wechat_name.trim()));
+                    }
+                    if let Some(ex) = c.targets.iter_mut().find(|t| t.name == target_name) {
+                        ex.enabled = true;
+                        ex.reply_mode = "auto".into();
+                        if ex.chat_type == "group" {
+                            ex.trigger_mode = "keyword".into();
+                            if ex.triggers.is_empty() {
+                                ex.triggers = triggers;
+                            }
+                        }
+                    } else {
+                        c.targets.push(MonitorTarget {
+                            name: target_name.clone(),
+                            channel_id: ev.channel_id.clone(),
+                            chat_type: if is_group { "group".into() } else { "user".into() },
+                            enabled: true,
+                            reply_mode: "auto".into(),
+                            trigger_mode: if is_group { "keyword".into() } else { "all".into() },
+                            triggers: if is_group { triggers } else { Vec::new() },
+                            important_keywords: vec![
+                                "@所有人".into(),
+                                "重要".into(),
+                                "通知".into(),
+                                "救命".into(),
+                            ],
+                            cooldown_seconds: if is_group { 10 } else { 6 },
+                            custom_note: if is_group {
+                                "主人跨会话指令自动放行群聊（仅@我回复）".into()
+                            } else {
+                                "主人跨会话指令自动放行私聊".into()
+                            },
+                            skill_name: String::new(),
+                            model_policy: "balanced".into(),
+                            ai_tag: c.default_ai_tag.clone(),
+                            multi_bubble: true,
+                            enable_mentions: is_group,
+                            enable_memes: true,
+                            enable_scroll_catchup: true,
+                            introduced: true,
+                        });
+                    }
+                });
+                if let Ok(new_cfg) = updated {
+                    let mut allowed: Vec<String> = new_cfg
+                        .targets
+                        .iter()
+                        .filter(|t| t.enabled && t.channel_id == ev.channel_id)
+                        .map(|t| t.name.clone())
+                        .collect();
+                    for o in &new_cfg.owner_channels {
+                        if !allowed.iter().any(|x| x == o) {
+                            allowed.push(o.clone());
+                        }
+                    }
+                    driver.sync_whitelist(allowed);
+                }
+            }
+
+            let mut cross_bubbles = act.bubbles.clone();
+            append_ai_tag(&mut cross_bubbles, &ai_tag);
+            let checked_cross = match state
+                .persona
+                .inspect_outbound_bubbles(&cross_bubbles, "wechat-auto", true)
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(target = %target_name, error = %e, "cross-session outbound blocked by quality gate");
+                    cross_failures.push(format!("「{target_name}」被安全质检拦截：{e}"));
+                    continue;
+                }
+            };
+
+            let mut cross_atts = Vec::new();
+            if !act.meme_text.is_empty() {
+                let expr = if act.meme_expr.is_empty() { "happy" } else { &act.meme_expr };
+                if let Ok(mp) = generate_meme_card(
+                    &state.meme_dir,
+                    state.avatar_path.as_deref(),
+                    &act.meme_text,
+                    expr,
+                ) {
+                    cross_atts.push(mp);
+                }
+            }
+
+            state.memory.add_trace_event(
+                &ev.channel_id,
+                tid,
+                "info",
+                "cross_send",
+                &target_name,
+                &format!(
+                    "开始执行主人跨会话调度 → 目标「{}」（{} 条气泡，{} 张配图）",
+                    target_name,
+                    checked_cross.sanitized_bubbles.len(),
+                    cross_atts.len()
+                ),
+                &serde_json::json!({
+                    "origin": ev.target.name,
+                    "target": target_name,
+                    "bubbles": checked_cross.sanitized_bubbles,
+                    "ensure_whitelist": act.ensure_whitelist,
+                })
+                .to_string(),
+            );
+
+            let cross_intent = ActionIntent::SendReply {
+                thread_id: target_name.clone(),
+                thread_title: target_name.clone(),
+                segments: checked_cross.sanitized_bubbles.clone(),
+                mentions: act.mentions.clone(),
+                attachments: cross_atts.clone(),
+                ai_tag: Some(ai_tag.clone()),
+            };
+            match driver.execute(cross_intent).await {
+                Ok(receipt) => {
+                    let _ = state.memory.record_message(
+                        &ev.channel_id,
+                        &target_name,
+                        "out",
+                        "Mochi",
+                        &checked_cross.sanitized_bubbles.join(" | "),
+                    );
+                    info!(origin = %ev.target.name, target = %target_name, detail = %receipt.detail, "cross-session dispatch succeeded");
+                    state.memory.add_trace_event(
+                        &ev.channel_id,
+                        tid,
+                        "info",
+                        "cross_send",
+                        &target_name,
+                        &format!("跨会话发送成功：{}", receipt.detail),
+                        &serde_json::json!({
+                            "sent_count": receipt.sent_count,
+                            "attachments": cross_atts.len(),
+                            "detail": receipt.detail,
+                        })
+                        .to_string(),
+                    );
+                }
+                Err(e) => {
+                    error!(origin = %ev.target.name, target = %target_name, error = %e, "cross-session dispatch failed");
+                    state.memory.add_trace_event(
+                        &ev.channel_id,
+                        tid,
+                        "error",
+                        "cross_send",
+                        &target_name,
+                        &format!("跨会话发送失败：{e}"),
+                        "{}",
+                    );
+                    cross_failures.push(format!("「{target_name}」发送失败：{e}"));
+                }
+            }
+        }
+        if !cross_failures.is_empty() {
+            owner_bubbles.push(format!(
+                "（实话汇报：刚才跨会话执行有异常 — {}）",
+                cross_failures.join("；")
+            ));
+        }
+    }
+
+    let mut attachments = Vec::new();
+    if !plan.meme_text.is_empty() && ev.target.enable_memes && !is_self_chat_name(&ev.target.name) {
+        if let Ok(mp) = generate_meme_card(
+            &state.meme_dir,
+            state.avatar_path.as_deref(),
+            &plan.meme_text,
+            &plan.meme_expr,
+        ) {
+            attachments.push(mp);
+        }
+    }
+
+    let _ = state.memory.record_message(
+        &ev.channel_id,
+        &ev.target.name,
+        "out",
+        "Mochi",
+        &owner_bubbles.join(" | "),
+    );
+
+    info!(
+        channel = %ev.channel_id,
+        target = %ev.target.name,
+        tier = %plan.tier,
+        effort = %plan.effort,
+        skill = %plan.skill_used,
+        engine = %plan.engine,
+        latency_ms = plan.latency_ms,
+        allow_send = allow_send,
+        cross_actions = plan.cross_actions.len(),
+        "live skill-driven reply ready"
+    );
+
+    if allow_send {
+        let intent = ActionIntent::SendReply {
+            thread_id: ev.target.name.clone(),
+            thread_title: ev.target.name.clone(),
+            segments: owner_bubbles.clone(),
+            mentions: plan.mentions,
+            attachments: attachments.clone(),
+            ai_tag: Some(ai_tag),
+        };
+        match driver.execute(intent).await {
+            Ok(receipt) => {
+                let _ = state
+                    .memory
+                    .mark_seen(&ev.channel_id, &ev.dedup_hash, &ev.target.name);
+                state.memory.add_trace_event(
+                    &ev.channel_id,
+                    tid,
+                    "info",
+                    "send",
+                    &ev.target.name,
+                    &format!("发送成功：{}", receipt.detail),
+                    &serde_json::json!({
+                        "sent_count": receipt.sent_count,
+                        "attachments": attachments.len(),
+                        "detail": receipt.detail,
+                    })
+                    .to_string(),
+                );
+            }
+            Err(e) => {
+                error!(error = %e, channel = %ev.channel_id, target = %ev.target.name, "driver atomic send failed");
+                state.memory.add_trace_event(
+                    &ev.channel_id,
+                    tid,
+                    "error",
+                    "send",
+                    &ev.target.name,
+                    &format!("微信发送失败/拦截：{e}"),
+                    "{}",
+                );
+            }
+        }
+    } else {
+        let _ = state
+            .memory
+            .mark_seen(&ev.channel_id, &ev.dedup_hash, &ev.target.name);
+        state.memory.add_trace_event(
+            &ev.channel_id,
+            tid,
+            "warn",
+            "send",
+            &ev.target.name,
+            &format!(
+                "草稿/观察模式未发送（会话模式={}，全局模式={}）",
+                ev.target.reply_mode, cfg.global_mode
+            ),
+            "{}",
+        );
+    }
+}
+
+async fn heartbeat_loop(state: Arc<ControlPlaneState>, cancel: CancellationToken) {
+    let mins = state.config_store.get().heartbeat_interval_minutes.max(1);
+    let mut ticker = tokio::time::interval(Duration::from_secs(mins * 60));
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = ticker.tick() => {
+                let n = state.heartbeat_count.fetch_add(1, Ordering::Relaxed) + 1;
+                let stats = state.memory.stats();
+                info!(
+                    heartbeat = n,
+                    messages = stats.total_messages,
+                    pending_approvals = stats.pending_approvals,
+                    "HEARTBEAT_OK"
+                );
+            }
+        }
+    }
+}
+
+fn is_owner_trigger(text: &str, configured_triggers: &[String]) -> bool {
+    let t = text.trim();
+    t.starts_with('/')
+        || t.starts_with("记住：")
+        || t.starts_with("记住:")
+        || t == "帮助"
+        || configured_triggers.iter().any(|kw| t.contains(kw))
+}
+
+/// Platform-agnostic driver polling loop consuming `CanonicalEvent`s from all registered `ChannelDriver`s.
+async fn driver_poll_loop(
+    state: Arc<ControlPlaneState>,
+    drivers: Vec<Arc<dyn ChannelDriver>>,
+    dispatcher: Arc<LaneDispatcher>,
+    cancel: CancellationToken,
+) {
+    loop {
+        let cfg = state.config_store.get();
+
+        for driver in &drivers {
+            let cid = driver.channel_id().to_string();
+
+            // Strict whitelist synchronization per channel
+            let allowed: Vec<String> = cfg
+                .targets
+                .iter()
+                .filter(|t| t.enabled && (t.channel_id.is_empty() || t.channel_id == cid))
+                .map(|t| t.name.clone())
+                .collect();
+            driver.sync_whitelist(allowed);
+
+            match driver.poll_events().await {
+                Ok(events) => {
+                    state.poll_count.fetch_add(1, Ordering::Relaxed);
+                    let health = driver.health().await;
+                    let next_agent_state = match health.status {
+                        DriverStatus::Ready => "RUNNING",
+                        DriverStatus::LoginRequired => "WAITING_LOGIN",
+                        DriverStatus::NotRunning => "WAITING_DRIVER",
+                        DriverStatus::Error => "DRIVER_ERROR",
+                    };
+                    state
+                        .drivers
+                        .write()
+                        .expect("drivers lock")
+                        .insert(cid.clone(), health);
+                    *state.agent_state.write().expect("agent_state lock") = next_agent_state.into();
+
+                    for ev in events {
+                        route_canonical_event(&state, &cfg, &dispatcher, ev).await;
+                    }
+                }
+                Err(e) => {
+                    warn!(channel = %cid, error = %e, "driver poll error");
+                }
+            }
+        }
+
+        let wait = Duration::from_secs_f64(cfg.poll_interval_seconds.clamp(1.5, 30.0));
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+async fn route_canonical_event(
+    state: &Arc<ControlPlaneState>,
+    cfg: &yuzu_core::AgentConfig,
+    dispatcher: &Arc<LaneDispatcher>,
+    ev: CanonicalEvent,
+) {
+    // Strict whitelist lookup
+    let Some(target) = cfg.targets.iter().find(|t| {
+        t.enabled
+            && (t.channel_id.is_empty() || t.channel_id == ev.channel_id)
+            && t.name == ev.thread_title
+    }) else {
+        return;
+    };
+
+    let image_paths = ev.image_paths();
+    let text_clean = ev.combined_text();
+    let text_clean = text_clean.trim();
+    if text_clean.is_empty() && image_paths.is_empty() {
+        return;
+    }
+
+    let zone = classify_trust_zone(&target.name, &target.chat_type, &cfg.owner_channels);
+    if zone == TrustZoneKind::OwnerZone && is_bot_reply_text(text_clean) {
+        return;
+    }
+
+    let img_key = image_paths
+        .iter()
+        .filter_map(|p| std::path::Path::new(p).file_name().and_then(|n| n.to_str()))
+        .collect::<Vec<_>>()
+        .join(",");
+    let hash = if img_key.is_empty() {
+        format!("{}::{}", target.name, text_clean)
+    } else {
+        format!("{}::{}::{}", target.name, text_clean, img_key)
+    };
+    if state
+        .memory
+        .is_seen(&ev.channel_id, &hash)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let flight_key = format!("{}::{}", ev.channel_id, hash);
+    if !dispatcher.try_claim_in_flight(&flight_key) {
+        return;
+    }
+
+    let should_trigger = if zone == TrustZoneKind::OwnerZone {
+        is_owner_trigger(text_clean, &target.triggers)
+    } else {
+        match target.trigger_mode.as_str() {
+            "all" => true,
+            _ => {
+                let self_at = if !cfg.self_wechat_name.trim().is_empty() {
+                    Some(format!("@{}", cfg.self_wechat_name.trim()))
+                } else {
+                    None
+                };
+                target.triggers.iter().any(|kw| text_clean.contains(kw))
+                    || self_at.as_deref().is_some_and(|at| text_clean.contains(at))
+            }
+        }
+    };
+    let short_trace = uuid::Uuid::new_v4().to_string()[..8].to_string();
+
+    if !should_trigger {
+        let _ = state.memory.mark_seen(&ev.channel_id, &hash, &target.name);
+        dispatcher.release_in_flight(&flight_key);
+        state.memory.add_trace_event(
+            &ev.channel_id,
+            &short_trace,
+            "info",
+            "detect",
+            &target.name,
+            &format!(
+                "检测到白名单新消息但未命中触发条件（trigger_mode={}）：{}",
+                target.trigger_mode, text_clean
+            ),
+            &serde_json::json!({
+                "ocr_text": text_clean,
+                "trigger_mode": target.trigger_mode,
+                "triggered": false,
+            })
+            .to_string(),
+        );
+        return;
+    }
+
+    let detect_msg = if image_paths.is_empty() {
+        format!("检测到新消息（OCR 识别内容）：{}", text_clean)
+    } else {
+        format!(
+            "检测到多模态新消息（含 {} 张图片/表情包）：{}",
+            image_paths.len(),
+            text_clean
+        )
+    };
+    state.memory.add_trace_event(
+        &ev.channel_id,
+        &short_trace,
+        "info",
+        "detect",
+        &target.name,
+        &detect_msg,
+        &serde_json::json!({
+            "ocr_text": text_clean,
+            "image_paths": image_paths,
+            "event_id": ev.event_id,
+            "triggered": true,
+        })
+        .to_string(),
+    );
+
+    info!(
+        trace_id = %short_trace,
+        channel = %ev.channel_id,
+        target = %target.name,
+        zone = ?zone,
+        images = image_paths.len(),
+        text = %text_clean,
+        "dispatching canonical event to session lane"
+    );
+
+    dispatcher
+        .dispatch(LaneEvent {
+            trace_id: short_trace,
+            dedup_hash: hash,
+            channel_id: ev.channel_id.clone(),
+            target: target.clone(),
+            text: text_clean.to_string(),
+            image_paths,
+            senders: if ev.sender_name.is_empty() {
+                Vec::new()
+            } else {
+                vec![ev.sender_name]
+            },
+        })
+        .await;
+}
+
+fn resolve_persona_root() -> Result<PathBuf> {
+    if let Ok(env_dir) = std::env::var("MOCHI_PERSONA_DIR").or_else(|_| std::env::var("YUZU_PERSONA_DIR")) {
+        let p = PathBuf::from(env_dir);
+        if p.join("persona.yaml").exists() {
+            return Ok(p);
+        }
+    }
+    for cand in [
+        PathBuf::from("/app/persona"),
+        PathBuf::from("persona"),
+        PathBuf::from("/app/examples/persona"),
+        PathBuf::from("examples/persona"),
+    ] {
+        if cand.join("persona.yaml").exists() {
+            return Ok(cand);
+        }
+    }
+    anyhow::bail!("未找到必需的 persona/persona.yaml（已检查 MOCHI_PERSONA_DIR、/app/persona、./persona、./examples/persona）")
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,yuzu_daemon=info,yuzu_control_plane=info,yuzu_channel_wechat=info".into()),
+        )
+        .init();
+
+    let data_dir = PathBuf::from(
+        std::env::var("MOCHI_DATA_DIR")
+            .or_else(|_| std::env::var("YUZU_DATA_DIR"))
+            .unwrap_or_else(|_| "/app/data".into()),
+    );
+    let config_path = data_dir.join("config.json");
+    let brain_dir = data_dir.join("brain");
+    let workspace_dir = data_dir.join("workspace");
+    let meme_dir = data_dir.join("memes");
+
+    let config_store = Arc::new(ConfigStore::load_or_create(&config_path)?);
+    let initial_cfg = config_store.get();
+
+    // Strict Persona SSOT loading (no silent fallback to hardcoded prompt)
+    let persona_root = resolve_persona_root()?;
+    let persona = Arc::new(PersonaEngine::load_strict(&persona_root, "wechat-auto")?);
+    let compiled_soul = persona.compile_soul_prompt("wechat-auto");
+
+    let model_manager = Arc::new(ModelRuntimeManager::new(&initial_cfg.llm));
+    let memory = Arc::new(BrainMemoryStore::open(&brain_dir, Some(&compiled_soul))?);
+
+    let skill_roots = vec![
+        brain_dir.join("skills"),
+        PathBuf::from("/app/skills"),
+        PathBuf::from("skills"),
+        PathBuf::from("/app/examples/brain/skills"),
+        PathBuf::from("examples/brain/skills"),
+    ];
+    let skills = Arc::new(SkillRegistry::discover(&skill_roots));
+
+    // Verify required default reply skill exists at startup
+    skills
+        .resolve_reply_skill(
+            &initial_cfg.default_reply_skill,
+            &initial_cfg.default_reply_skill,
+            TrustZoneKind::UntrustedZone,
+        )
+        .with_context(|| {
+            format!(
+                "启动校验失败：默认回复技能 `{}` 不存在或不合规，请检查 data/brain/skills/",
+                initial_cfg.default_reply_skill
+            )
+        })?;
+
+    let compiler = Arc::new(ContextCompiler::new(workspace_dir.join("scratch")));
+    let sandbox = Arc::new(SandboxExecutor::new(&workspace_dir));
+
+    // Plug in Driver #1: WeChatDriver (future drivers simply register into `driver_list`)
+    let wechat_driver = Arc::new(WeChatDriver::with_media_dir(
+        initial_cfg.ui_geometry.clone(),
+        initial_cfg.owner_channels.clone(),
+        data_dir.join("inbound_media"),
+    ));
+    let driver_list: Vec<Arc<dyn ChannelDriver>> = vec![wechat_driver];
+    let mut driver_map: HashMap<String, Arc<dyn ChannelDriver>> = HashMap::new();
+    let mut initial_health: BTreeMap<String, yuzu_core::DriverHealth> = BTreeMap::new();
+    for d in &driver_list {
+        driver_map.insert(d.channel_id().to_string(), d.clone());
+        initial_health.insert(d.channel_id().to_string(), d.health().await);
+    }
+
+    let mut avatar_candidates = Vec::new();
+    if let Ok(env_av) = std::env::var("MOCHI_AVATAR_PATH") {
+        avatar_candidates.push(PathBuf::from(env_av));
+    }
+    avatar_candidates.extend([
+        PathBuf::from("/app/assets/avatar.png"),
+        PathBuf::from("assets/avatar.png"),
+        data_dir.join("avatar/avatar.png"),
+    ]);
+    let avatar_path = avatar_candidates.into_iter().find(|p| p.exists());
+
+    let state = Arc::new(ControlPlaneState {
+        config_store: config_store.clone(),
+        model_manager: model_manager.clone(),
+        memory: memory.clone(),
+        skills: skills.clone(),
+        persona,
+        compiler,
+        meme_dir,
+        avatar_path,
+        poll_count: AtomicU64::new(0),
+        heartbeat_count: AtomicU64::new(0),
+        drivers: RwLock::new(initial_health),
+        agent_state: RwLock::new("STARTING".into()),
+    });
+
+    let cancel = CancellationToken::new();
+    let dispatcher = Arc::new(LaneDispatcher::new(
+        Arc::new(driver_map),
+        state.clone(),
+        sandbox.clone(),
+        cancel.clone(),
+    ));
+
+    tokio::spawn(heartbeat_loop(state.clone(), cancel.clone()));
+    tokio::spawn(driver_poll_loop(
+        state.clone(),
+        driver_list,
+        dispatcher.clone(),
+        cancel.clone(),
+    ));
+
+    let host = std::env::var("AGENT_HOST").unwrap_or_else(|_| initial_cfg.host.clone());
+    let port: u16 = std::env::var("AGENT_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(initial_cfg.port);
+    let addr = format!("{host}:{port}");
+
+    info!(
+        addr = %addr,
+        active_provider = %model_manager.active_snapshot().provider_id,
+        default_reply_skill = %initial_cfg.default_reply_skill,
+        discovered_skills = skills.list().len(),
+        "yuzu-agent (Mochi Personal Agent OS) listening"
+    );
+
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let app = build_router(state);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            cancel.cancel();
+            info!("yuzu-agent received shutdown signal");
+        })
+        .await?;
+
+    Ok(())
+}

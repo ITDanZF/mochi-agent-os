@@ -1,0 +1,61 @@
+services:
+  mochi-agent:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        INSTALL_AGY: "${INSTALL_AGY:-true}"
+    container_name: mochi-agent-os
+    restart: unless-stopped
+    shm_size: "2gb"
+    security_opt:
+      - seccomp:unconfined
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    dns:
+      - 223.5.5.5
+      - 119.29.29.29
+    ports:
+      - "127.0.0.1:18765:18765"   # Mochi Agent OS Web Control Plane & Live Logs
+      - "127.0.0.1:18767:3000"    # Selkies Isolated Linux WeChat Desktop (QR Login / Live View)
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Asia/Shanghai
+      - LC_ALL=zh_CN.UTF-8
+      - PIXELFLUX_WAYLAND=false
+      - DISPLAY=:1
+      - XAUTHORITY=/config/.XDG/Xauthority
+      - WECHAT_CONTAINER_MODE=1
+      - AGENT_HOST=0.0.0.0
+      - AGENT_PORT=18765
+      - MOCHI_DATA_DIR=/app/data
+      - MOCHI_PERSONA_DIR=/app/persona
+      - MOCHI_ASSETS_DIR=/app/assets/expressions
+      - NOVNC_URL=http://127.0.0.1:18767/
+      # Model provider selection: agy | deepseek | gemini | openai | anthropic
+      - LLM_PROVIDER=${LLM_PROVIDER:-auto}
+      - LLM_PROXY_URL=${LLM_PROXY_URL:-}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com/v1}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-}
+      - ANTHROPIC_AUTH_TOKEN=${ANTHROPIC_AUTH_TOKEN:-}
+      - ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL:-}
+    volumes:
+      # Persistent runtime data (config.json, brain Markdown SSOT, SQLite WAL, memes, inbound media)
+      - ./data:/app/data
+      - ./logs:/app/logs
+      # Persona SSOT, default Skill templates, and optional custom sticker expression pack
+      - ./persona:/app/persona:ro
+      - ./examples:/app/examples:ro
+      - ./assets:/app/assets:ro
+      # Persistent Linux WeChat 4.1 session (native Docker volume; never pass `-v` to `docker compose down`!)
+      - mochi_weixin_config:/config
+      # Private agy CLI OAuth credential volume (never baked into the image)
+      - mochi_agy_auth:/root/.gemini/antigravity-cli
+
+volumes:
+  mochi_weixin_config:
+  mochi_agy_auth:

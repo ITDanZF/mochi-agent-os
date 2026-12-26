@@ -1,0 +1,16 @@
+[package]
+name = "yuzu-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+regex.workspace = true
+uuid.workspace = true
+tracing.workspace = true

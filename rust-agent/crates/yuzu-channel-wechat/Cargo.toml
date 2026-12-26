@@ -1,0 +1,18 @@
+[package]
+name = "yuzu-channel-wechat"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+yuzu-core = { path = "../yuzu-core" }
+tokio.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+image.workspace = true
+ab_glyph.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["xtest"] }
