@@ -764,6 +764,226 @@ pub fn mask_non_text_bubbles(img: &DynamicImage) -> (DynamicImage, BubbleMaskSta
     (DynamicImage::ImageRgb8(out), stats)
 }
 
+/// Visual voice bubble detected directly from WeChat message-pane pixels (independent of full-page OCR).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedVoiceBubble {
+    pub side: &'static str,
+    pub rect: (u32, u32, u32, u32),
+    pub has_unread_red_dot: bool,
+    /// Center `(x, y)` in `msg_img` of Linux WeChat 4.1's inline `转文字` pill button (if visible).
+    pub transcribe_pill_center: Option<(u32, u32)>,
+}
+
+/// Pixel-exact detector for Linux WeChat 4.1 voice bubbles in `msg_img`:
+/// 1) Right-side green voice bubbles (`30..=52px` tall) so our own voice replies advance `turn_anchor`.
+/// 2) Left-side inbound voice bubbles (`30..=50px` tall) anchored by WeChat's unmistakable unread red dot
+///    and/or inline `转文字` pill button — catches short 1"–5" voice bubbles even when full-page Tesseract skips them!
+pub fn detect_voice_bubbles_in_msg_pane(msg_img: &DynamicImage) -> Vec<DetectedVoiceBubble> {
+    let rgb = msg_img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w < 180 || h < 60 {
+        return Vec::new();
+    }
+    let canvas = estimate_canvas_rgb(&rgb);
+    let canvas_luma = rgb_luma(canvas[0], canvas[1], canvas[2]);
+
+    let mut out: Vec<DetectedVoiceBubble> = Vec::new();
+
+    // 1. Detect right-side WeChat green single-row voice bubbles (height 30..=52px, width >= 60px)
+    let right_x0 = w / 2;
+    let mut y = 0u32;
+    while y < h {
+        let mut row_min_x = u32::MAX;
+        let mut row_max_x = 0u32;
+        let mut gcnt = 0u32;
+        for x in (right_x0..w).step_by(2) {
+            let p = rgb.get_pixel(x, y);
+            if is_wechat_green_px(p[0], p[1], p[2]) {
+                gcnt += 2;
+                row_min_x = row_min_x.min(x);
+                row_max_x = row_max_x.max(x);
+            }
+        }
+        if gcnt >= 56 && row_max_x >= w.saturating_sub(36) {
+            let by0 = y;
+            let mut bx0 = row_min_x;
+            let mut bx1 = row_max_x;
+            while y + 1 < h {
+                y += 1;
+                let mut cnt = 0u32;
+                let mut rmin = u32::MAX;
+                let mut rmax = 0u32;
+                for x in (right_x0..w).step_by(2) {
+                    let p = rgb.get_pixel(x, y);
+                    if is_wechat_green_px(p[0], p[1], p[2]) {
+                        cnt += 2;
+                        rmin = rmin.min(x);
+                        rmax = rmax.max(x);
+                    }
+                }
+                if cnt >= 40 {
+                    bx0 = bx0.min(rmin);
+                    bx1 = bx1.max(rmax);
+                } else {
+                    break;
+                }
+            }
+            let bh = y.saturating_sub(by0);
+            let bw = bx1.saturating_sub(bx0) + 1;
+            if (30..=52).contains(&bh) && bw >= 60 {
+                out.push(DetectedVoiceBubble {
+                    side: "right",
+                    rect: (bx0, by0, bw, bh),
+                    has_unread_red_dot: false,
+                    transcribe_pill_center: None,
+                });
+            }
+        }
+        y += 1;
+    }
+
+    // 2. Detect left-side inbound voice bubbles anchored by unread red dot and/or inline `转文字` pill
+    let is_left_bubble_px = |x: u32, yy: u32| -> bool {
+        let p = rgb.get_pixel(x, yy);
+        let luma = rgb_luma(p[0], p[1], p[2]);
+        let chroma = rgb_chroma(p[0], p[1], p[2]);
+        chroma <= 18 && (luma - canvas_luma).abs() >= 9
+    };
+
+    let left_scan_max = (w * 48 / 100).min(270);
+    let mut ly = 0u32;
+    while ly < h {
+        let mut span_start: Option<u32> = None;
+        let mut span_end = 0u32;
+        let mut gap = 0u32;
+        for x in 2..left_scan_max {
+            if is_left_bubble_px(x, ly) {
+                if span_start.is_none() {
+                    if x > 24 {
+                        break;
+                    }
+                    span_start = Some(x);
+                }
+                span_end = x;
+                gap = 0;
+            } else if span_start.is_some() {
+                gap += 1;
+                if gap >= 5 {
+                    break;
+                }
+            }
+        }
+        let Some(mut bx0) = span_start else {
+            ly += 1;
+            continue;
+        };
+        let mut bx1 = span_end;
+        if bx1.saturating_sub(bx0) < 52 {
+            ly += 1;
+            continue;
+        }
+        let by0 = ly;
+        while ly + 1 < h {
+            ly += 1;
+            let mut s0: Option<u32> = None;
+            let mut s1 = 0u32;
+            let mut g2 = 0u32;
+            for x in 2..left_scan_max {
+                if is_left_bubble_px(x, ly) {
+                    if s0.is_none() {
+                        if x > 24 {
+                            break;
+                        }
+                        s0 = Some(x);
+                    }
+                    s1 = x;
+                    g2 = 0;
+                } else if s0.is_some() {
+                    g2 += 1;
+                    if g2 >= 5 {
+                        break;
+                    }
+                }
+            }
+            if let Some(a) = s0 {
+                if s1.saturating_sub(a) >= 44 {
+                    bx0 = bx0.min(a);
+                    bx1 = bx1.max(s1);
+                    continue;
+                }
+            }
+            break;
+        }
+        let bh = ly.saturating_sub(by0);
+        let bw = bx1.saturating_sub(bx0) + 1;
+        if (30..=50).contains(&bh) && (56..=260).contains(&bw) {
+            let rx0 = bx1.saturating_sub(2);
+            let rx1 = (bx1 + 22).min(w);
+            let ry0 = (by0 + 6).min(h);
+            let ry1 = (by0 + bh).saturating_sub(6).min(h);
+            let mut red_px = 0u32;
+            for ry in ry0..ry1 {
+                for rx in rx0..rx1 {
+                    let p = rgb.get_pixel(rx, ry);
+                    let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+                    if r >= 165 && g <= 95 && b <= 95 && (r - g) >= 80 {
+                        red_px += 1;
+                    }
+                }
+            }
+            let has_unread_red_dot = (3..=50).contains(&red_px);
+
+            let px0 = (bx1 + 8).min(w);
+            let px1 = (bx1 + 98).min(w);
+            let py0 = (by0 + 4).min(h);
+            let py1 = (by0 + bh).saturating_sub(4).min(h);
+            let mut pill_min_x = u32::MAX;
+            let mut pill_max_x = 0u32;
+            let mut pill_min_y = u32::MAX;
+            let mut pill_max_y = 0u32;
+            let mut pill_px = 0u32;
+            for py in py0..py1 {
+                for px in px0..px1 {
+                    let p = rgb.get_pixel(px, py);
+                    let luma = rgb_luma(p[0], p[1], p[2]);
+                    let chroma = rgb_chroma(p[0], p[1], p[2]);
+                    if chroma <= 18 && (luma - canvas_luma).abs() >= 8 {
+                        pill_min_x = pill_min_x.min(px);
+                        pill_max_x = pill_max_x.max(px);
+                        pill_min_y = pill_min_y.min(py);
+                        pill_max_y = pill_max_y.max(py);
+                        pill_px += 1;
+                    }
+                }
+            }
+            let transcribe_pill_center = if pill_px >= 280 && pill_max_x > pill_min_x && pill_max_y > pill_min_y {
+                let pw = pill_max_x - pill_min_x + 1;
+                let ph = pill_max_y - pill_min_y + 1;
+                if (36..=88).contains(&pw) && (16..=32).contains(&ph) {
+                    Some(((pill_min_x + pill_max_x) / 2, (pill_min_y + pill_max_y) / 2))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if has_unread_red_dot || transcribe_pill_center.is_some() {
+                out.push(DetectedVoiceBubble {
+                    side: "left",
+                    rect: (bx0, by0, bw, bh),
+                    has_unread_red_dot,
+                    transcribe_pill_center,
+                });
+            }
+        }
+        ly += 1;
+    }
+
+    out.sort_by_key(|v| v.rect.1);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -964,5 +1184,44 @@ mod tests {
         let eff = calibrate_geometry_from_frame(&DynamicImage::ImageRgb8(rgb), &UiGeometryConfig::default());
         assert_eq!(eff.nav_rail_width_px, 61);
         assert_eq!(eff.sidebar_right_px, 259);
+    }
+
+    #[test]
+    fn detects_left_voice_bubble_with_red_dot_and_pill_plus_right_green_voice_bubble() {
+        let mut rgb = RgbImage::from_pixel(575, 638, Rgb([30, 30, 31]));
+        for y in 100..137 {
+            for x in 8..180 {
+                rgb.put_pixel(x, y, Rgb([44, 44, 45]));
+            }
+        }
+        for y in 490..527 {
+            for x in 410..574 {
+                rgb.put_pixel(x, y, Rgb([40, 181, 97]));
+            }
+        }
+        for y in 588..625 {
+            for x in 6..105 {
+                rgb.put_pixel(x, y, Rgb([44, 44, 45]));
+            }
+        }
+        for y in 604..609 {
+            for x in 106..111 {
+                rgb.put_pixel(x, y, Rgb([235, 70, 70]));
+            }
+        }
+        for y in 596..618 {
+            for x in 118..170 {
+                rgb.put_pixel(x, y, Rgb([41, 41, 42]));
+            }
+        }
+
+        let found = detect_voice_bubbles_in_msg_pane(&DynamicImage::ImageRgb8(rgb));
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].side, "right");
+        assert_eq!(found[0].rect.1, 490);
+        assert_eq!(found[1].side, "left");
+        assert_eq!(found[1].rect.1, 588);
+        assert!(found[1].has_unread_red_dot);
+        assert_eq!(found[1].transcribe_pill_center, Some((143, 606)));
     }
 }
