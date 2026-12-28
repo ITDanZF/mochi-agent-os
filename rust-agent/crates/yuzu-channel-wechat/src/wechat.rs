@@ -14,11 +14,11 @@ use crate::inbox::{
 };
 use crate::ocr::{OcrEngine, OcrLine, TesseractOcrEngine};
 use crate::x11::{
-    capture_root_region_bg, capture_wechat_image_viewer_hd, capture_window_bg, click_abs_screen,
-    click_window_rel, find_wechat_window, fit_wechat_window_to_screen, get_display_geometry,
-    paste_image_and_send, paste_text_and_send, press_escape_key, read_clipboard_text,
-    record_and_send_voice_wav, right_click_window_rel, search_and_open_chat,
-    window_needs_auto_fit, WindowRect,
+    capture_root_region_bg, capture_wechat_image_viewer_hd, capture_wechat_voice_playback_wav,
+    capture_window_bg, click_abs_screen, click_window_rel, find_wechat_window,
+    fit_wechat_window_to_screen, get_display_geometry, paste_image_and_send, paste_text_and_send,
+    press_escape_key, read_clipboard_text, record_and_send_voice_wav, right_click_window_rel,
+    search_and_open_chat, window_needs_auto_fit, WindowRect,
 };
 use anyhow::{bail, Result};
 use async_trait::async_trait;
@@ -916,123 +916,49 @@ impl DriverRuntimeInner {
                     ins1 && ins2
                 };
                 if should_transcribe {
-                    let triggered = if let Some((px, py)) = pill_xy {
+                    let _ = std::fs::create_dir_all(&self.inbound_media_dir);
+                    let wav_name = format!("wx_voice_{}.wav", Local::now().timestamp_millis());
+                    let wav_path = self.inbound_media_dir.join(&wav_name);
+                    info!(
+                        target = %title,
+                        secs = secs,
+                        x = click_x,
+                        y = click_y,
+                        "detected inbound voice bubble; capturing real playback WAV via PulseAudio output.monitor"
+                    );
+                    let captured_wav = capture_wechat_voice_playback_wav(
+                        win, rect, click_x, click_y, secs, &wav_path,
+                    )
+                    .await
+                    .unwrap_or(false);
+
+                    if captured_wav && wav_path.exists() {
                         info!(
                             target = %title,
                             secs = secs,
-                            pill_x = px,
-                            pill_y = py,
-                            "detected inbound voice bubble with inline 转文字 pill; clicking directly"
+                            wav = %wav_path.display(),
+                            "captured audible inbound voice WAV cleanly for direct multimodal hearing"
                         );
-                        click_window_rel(win, rect, px, py).await.is_ok()
-                    } else {
-                        info!(
-                            target = %title,
-                            secs = secs,
-                            x = click_x,
-                            y = click_y,
-                            "detected inbound voice bubble; triggering WeChat official right-click 转文字"
+                        let note = format!(
+                            "（收到 {secs} 秒微信语音原声 WAV，请直接调用读文件工具听音理解对方内容、方言与语气并自然回应）"
                         );
-                        self.right_click_and_select_menu(
-                            win,
-                            rect,
-                            click_x,
-                            click_y,
-                            &["转文字", "转为文字", "Convert to Text"],
-                        )
-                        .await
-                        .unwrap_or(false)
-                    };
-
-                    if triggered {
-                        let existing_texts: HashSet<String> = messages
-                            .iter()
-                            .map(|m| m.text.trim().to_string())
-                            .collect();
-                        let mut transcript = String::new();
-                        for wait_ms in [1400u64, 1600, 2000, 2200] {
-                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                            let Ok(img2) = capture_window_bg(win, rect) else {
-                                continue;
-                            };
-                            let msg_img2 = img2.crop_imm(msg_left, msg_top, msg_w, msg_h);
-                            let v_top_after = detect_voice_bubbles_in_msg_pane(&msg_img2)
-                                .into_iter()
-                                .rev()
-                                .find(|v| v.side == "left")
-                                .map(|v| (v.rect.1 + v.rect.3) as f32)
-                                .unwrap_or_else(|| (v_top - 80.0).max(0.0));
-                            let crop_y = (v_top_after as u32).min(msg_h.saturating_sub(24));
-                            let crop_h = msg_h.saturating_sub(crop_y).max(24);
-                            let crop_w = ((msg_w as f32) * 0.78) as u32;
-                            let sub_crop = msg_img2.crop_imm(0, crop_y, crop_w.max(120).min(msg_w), crop_h);
-                            let (masked_sub, _) = mask_non_text_bubbles(&sub_crop);
-                            if let Ok(sub_lines) = self.ocr.recognize(&masked_sub).await {
-                                let mut still_converting = false;
-                                let mut parts = Vec::new();
-                                for l in sub_lines {
-                                    let t = l.text.trim();
-                                    if t.is_empty()
-                                        || (l.left / (crop_w.max(1) as f32)) >= 0.45
-                                        || parse_voice_bubble_seconds(t).is_some()
-                                    {
-                                        continue;
-                                    }
-                                    if t.contains("转换中") || t.to_lowercase().contains("converting") {
-                                        still_converting = true;
-                                        continue;
-                                    }
-                                    if t.contains("未能转换")
-                                        || t.contains("无法转换")
-                                        || t.contains("未能识别")
-                                        || t.to_lowercase().contains("unable to convert")
-                                    {
-                                        still_converting = false;
-                                        parts.clear();
-                                        break;
-                                    }
-                                    let has_cjk = t.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
-                                    if !has_cjk && t.chars().count() <= 2 {
-                                        still_converting = true;
-                                        continue;
-                                    }
-                                    if matches!(t, "转文字" | "转为文字" | "收起" | "已转文字")
-                                        || existing_texts.contains(t)
-                                    {
-                                        continue;
-                                    }
-                                    parts.push(t.to_string());
-                                }
-                                let joined = parts.join(" ").trim().to_string();
-                                if !joined.is_empty() && !still_converting {
-                                    transcript = joined;
-                                    break;
-                                }
-                            }
-                        }
-
-                        let final_text = if !transcript.is_empty() {
-                            info!(target = %title, secs = secs, transcript = %transcript, "voice bubble transcribed cleanly");
-                            transcript
-                        } else {
-                            warn!(target = %title, secs = secs, "WeChat voice-to-text produced empty transcript");
-                            format!("（{secs}秒语音，微信未能识别出文字，可请对方重说或直接打字说明）")
-                        };
-
                         if let Some(v_idx) = opt_v_idx {
-                            messages[v_idx].text = final_text;
+                            messages[v_idx].text = note;
+                            messages[v_idx].file_path = Some(wav_path.display().to_string());
+                            messages[v_idx].file_name = Some(wav_name);
+                            messages[v_idx].file_ext = Some("wav".into());
                             messages[v_idx].is_voice_transcript = true;
                         } else {
                             messages.push(ChatMessage {
                                 side: "left".into(),
-                                text: final_text,
+                                text: note,
                                 score: 1.0,
                                 top: v_top + 8.0,
                                 image_path: None,
                                 media_dhash: None,
-                                file_path: None,
-                                file_name: None,
-                                file_ext: None,
+                                file_path: Some(wav_path.display().to_string()),
+                                file_name: Some(wav_name),
+                                file_ext: Some("wav".into()),
                                 is_voice_transcript: true,
                                 link_url: None,
                                 link_title: None,
@@ -1040,9 +966,134 @@ impl DriverRuntimeInner {
                             messages.sort_by(|a, b| a.top.partial_cmp(&b.top).unwrap_or(std::cmp::Ordering::Equal));
                         }
                     } else {
-                        info!(target = %title, secs = secs, "voice bubble transcription trigger did not open; suppressing raw duration label");
-                        if let Some(v_idx) = opt_v_idx {
-                            drop_voice_label_indices.push(v_idx);
+                        let triggered = if let Some((px, py)) = pill_xy {
+                            info!(
+                                target = %title,
+                                secs = secs,
+                                pill_x = px,
+                                pill_y = py,
+                                "audio capture silent; falling back to inline 转文字 pill click"
+                            );
+                            click_window_rel(win, rect, px, py).await.is_ok()
+                        } else {
+                            info!(
+                                target = %title,
+                                secs = secs,
+                                x = click_x,
+                                y = click_y,
+                                "audio capture silent; falling back to right-click 转文字"
+                            );
+                            self.right_click_and_select_menu(
+                                win,
+                                rect,
+                                click_x,
+                                click_y,
+                                &["转文字", "转为文字", "Convert to Text"],
+                            )
+                            .await
+                            .unwrap_or(false)
+                        };
+
+                        if triggered {
+                            let existing_texts: HashSet<String> = messages
+                                .iter()
+                                .map(|m| m.text.trim().to_string())
+                                .collect();
+                            let mut transcript = String::new();
+                            for wait_ms in [1400u64, 1600, 2000, 2200] {
+                                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                                let Ok(img2) = capture_window_bg(win, rect) else {
+                                    continue;
+                                };
+                                let msg_img2 = img2.crop_imm(msg_left, msg_top, msg_w, msg_h);
+                                let v_top_after = detect_voice_bubbles_in_msg_pane(&msg_img2)
+                                    .into_iter()
+                                    .rev()
+                                    .find(|v| v.side == "left")
+                                    .map(|v| (v.rect.1 + v.rect.3) as f32)
+                                    .unwrap_or_else(|| (v_top - 80.0).max(0.0));
+                                let crop_y = (v_top_after as u32).min(msg_h.saturating_sub(24));
+                                let crop_h = msg_h.saturating_sub(crop_y).max(24);
+                                let crop_w = ((msg_w as f32) * 0.78) as u32;
+                                let sub_crop = msg_img2.crop_imm(0, crop_y, crop_w.max(120).min(msg_w), crop_h);
+                                let (masked_sub, _) = mask_non_text_bubbles(&sub_crop);
+                                if let Ok(sub_lines) = self.ocr.recognize(&masked_sub).await {
+                                    let mut still_converting = false;
+                                    let mut parts = Vec::new();
+                                    for l in sub_lines {
+                                        let t = l.text.trim();
+                                        if t.is_empty()
+                                            || (l.left / (crop_w.max(1) as f32)) >= 0.45
+                                            || parse_voice_bubble_seconds(t).is_some()
+                                        {
+                                            continue;
+                                        }
+                                        if t.contains("转换中") || t.to_lowercase().contains("converting") {
+                                            still_converting = true;
+                                            continue;
+                                        }
+                                        if t.contains("未能转换")
+                                            || t.contains("无法转换")
+                                            || t.contains("未能识别")
+                                            || t.to_lowercase().contains("unable to convert")
+                                        {
+                                            still_converting = false;
+                                            parts.clear();
+                                            break;
+                                        }
+                                        let has_cjk = t.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+                                        if !has_cjk && t.chars().count() <= 3 {
+                                            still_converting = true;
+                                            continue;
+                                        }
+                                        if matches!(t, "转文字" | "转为文字" | "收起" | "已转文字")
+                                            || existing_texts.contains(t)
+                                        {
+                                            continue;
+                                        }
+                                        parts.push(t.to_string());
+                                    }
+                                    let joined = parts.join(" ").trim().to_string();
+                                    if !joined.is_empty() && !still_converting {
+                                        transcript = joined;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            let final_text = if !transcript.is_empty() {
+                                info!(target = %title, secs = secs, transcript = %transcript, "voice bubble transcribed cleanly");
+                                transcript
+                            } else {
+                                warn!(target = %title, secs = secs, "WeChat voice-to-text produced empty transcript");
+                                format!("（{secs}秒语音，微信未能识别出文字，可请对方重说或直接打字说明）")
+                            };
+
+                            if let Some(v_idx) = opt_v_idx {
+                                messages[v_idx].text = final_text;
+                                messages[v_idx].is_voice_transcript = true;
+                            } else {
+                                messages.push(ChatMessage {
+                                    side: "left".into(),
+                                    text: final_text,
+                                    score: 1.0,
+                                    top: v_top + 8.0,
+                                    image_path: None,
+                                    media_dhash: None,
+                                    file_path: None,
+                                    file_name: None,
+                                    file_ext: None,
+                                    is_voice_transcript: true,
+                                    link_url: None,
+                                    link_title: None,
+                                });
+                                messages.sort_by(|a, b| a.top.partial_cmp(&b.top).unwrap_or(std::cmp::Ordering::Equal));
+                            }
+                        } else {
+                            info!(target = %title, secs = secs, "voice bubble transcription trigger did not open; suppressing raw duration label");
+                            if let Some(v_idx) = opt_v_idx {
+                                drop_voice_label_indices.push(v_idx);
+                            }
                         }
                     }
                 }
@@ -2010,7 +2061,19 @@ fn levenshtein_chars(a: &[char], b: &[char]) -> usize {
 
 fn push_chat_message_block(blocks: &mut Vec<ContentBlock>, item: &ChatMessage) {
     let t = item.text.trim();
-    if let Some(ref fp) = item.file_path {
+    if item.is_voice_transcript {
+        if !t.is_empty() {
+            blocks.push(ContentBlock::AudioTranscript { text: t.to_string() });
+        }
+        if let Some(ref fp) = item.file_path {
+            blocks.push(ContentBlock::File {
+                local_path: PathBuf::from(fp),
+                file_name: item.file_name.clone().unwrap_or_else(|| "wx_voice.wav".into()),
+                ext: item.file_ext.clone().unwrap_or_else(|| "wav".into()),
+                excerpt: String::new(),
+            });
+        }
+    } else if let Some(ref fp) = item.file_path {
         blocks.push(ContentBlock::File {
             local_path: PathBuf::from(fp),
             file_name: item.file_name.clone().unwrap_or_else(|| "document".into()),

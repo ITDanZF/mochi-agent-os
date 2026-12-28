@@ -608,9 +608,35 @@ impl ModelAdapter for AgyHeadlessAdapter {
                     && !existing_history_images.contains(&p)
             })
             .collect();
-        if !existing_attachments.is_empty() {
+        let mut audio_attachments: Vec<&String> = Vec::new();
+        let mut doc_attachments: Vec<&String> = Vec::new();
+        for att_p in existing_attachments {
+            let ext = Path::new(att_p.as_str())
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "wav" | "mp3" | "ogg" | "m4a" | "flac") {
+                audio_attachments.push(att_p);
+            } else {
+                doc_attachments.push(att_p);
+            }
+        }
+        if !audio_attachments.is_empty() {
+            combined_prompt.push_str("\n\n[微信原生语音原声直听指令（多模态直听，支持粤语/东北话/陕西话/台湾腔/普通话）]\n对方本轮发来真实微信语音原声音频，请**务必先调用读文件工具直接聆听下方音频文件**，听清对方说的每一个字、所用方言和语气情绪（严禁不听音频凭空猜测，严禁误称对方语音没转出来）！\n- 若对方讲的是**粤语 / 东北话 / 陕西话 / 台湾腔**，请在返回的 JSON 中填写 `\"reply_dialect\":\"粤语\"`（或对应方言名），并直接用该方言的地道口语在 `bubbles` 中自然回应（系统会自动匹配对应免费方言音色发出微信绿色语音条）；普通话则 `reply_dialect` 留空 `\"\"`。\n- bubbles 气泡正文中严禁泄露任何本地文件路径：\n");
+            for aud_p in &audio_attachments {
+                combined_prompt.push_str(&format!("- {aud_p}\n"));
+                if let Some(parent) = Path::new(aud_p.as_str()).parent() {
+                    let s = parent.display().to_string();
+                    if !add_dirs.contains(&s) {
+                        add_dirs.push(s);
+                    }
+                }
+            }
+        }
+        if !doc_attachments.is_empty() {
             combined_prompt.push_str("\n\n[本地只读文档与网页全文摘录（按需查阅）]\n对方发来的文档附件或网页全文已安全隔离归档在以下只读路径。文本摘要已在上方提供；若需要查看完整表格、PDF页面或文章细节，请直接调用读文件工具查看（bubbles 回复中严禁泄露本地文件路径）：\n");
-            for att_p in &existing_attachments {
+            for att_p in &doc_attachments {
                 combined_prompt.push_str(&format!("- {att_p}\n"));
                 if let Some(parent) = Path::new(att_p.as_str()).parent() {
                     let s = parent.display().to_string();

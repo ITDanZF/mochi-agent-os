@@ -139,6 +139,8 @@ pub struct ReplyPlan {
     pub skip: bool,
     #[serde(default)]
     pub skip_reason: String,
+    #[serde(default)]
+    pub reply_dialect: String,
     pub tier: String,
     pub effort: String,
     pub engine: String,
@@ -271,6 +273,8 @@ struct RawLlmJson {
     #[serde(default)]
     skip_reason: String,
     #[serde(default)]
+    reply_dialect: String,
+    #[serde(default)]
     escalate: bool,
     #[serde(default)]
     escalate_expert: bool,
@@ -297,6 +301,7 @@ pub fn parse_llm_reply_json(
                 config_actions: Vec::new(),
                 skip: false,
                 skip_reason: String::new(),
+                reply_dialect: String::new(),
                 tier: tier.as_str().into(),
                 effort: tier.effort_str().into(),
                 engine,
@@ -323,6 +328,7 @@ pub fn parse_llm_reply_json(
                 } else {
                     parsed.skip_reason.trim().to_string()
                 },
+                reply_dialect: String::new(),
                 tier: tier.as_str().into(),
                 effort: tier.effort_str().into(),
                 engine,
@@ -434,6 +440,7 @@ pub fn parse_llm_reply_json(
                 config_actions,
                 skip: false,
                 skip_reason: String::new(),
+                reply_dialect: parsed.reply_dialect.trim().chars().take(12).collect(),
                 tier: tier.as_str().into(),
                 effort: tier.effort_str().into(),
                 engine,
@@ -471,6 +478,7 @@ pub fn parse_llm_reply_json(
         config_actions: Vec::new(),
         skip: false,
         skip_reason: String::new(),
+        reply_dialect: String::new(),
         tier: tier.as_str().into(),
         effort: tier.effort_str().into(),
         engine,

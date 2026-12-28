@@ -738,6 +738,125 @@ pub async fn ensure_virtual_mic_ready() -> Result<()> {
     bail!("virtual mic is only available inside the Linux sandbox container")
 }
 
+/// Inspects a 16-bit PCM WAV file and returns `true` if it contains genuine audible speech
+/// (peak amplitude > 200 and >= 400 non-quiet samples), rejecting silent/empty captures.
+pub fn wav_has_audible_signal(wav_path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(wav_path) else {
+        return false;
+    };
+    if bytes.len() < 44 + 800 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return false;
+    }
+    let mut peak: i32 = 0;
+    let mut active: usize = 0;
+    for chunk in bytes[44..].chunks_exact(2) {
+        let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+        let mag = sample.abs();
+        if mag > peak {
+            peak = mag;
+        }
+        if mag > 200 {
+            active += 1;
+        }
+    }
+    peak > 200 && active >= 400
+}
+
+/// Captures genuine WeChat inbound voice playback directly from the container's PulseAudio
+/// `output.monitor` sink into a 16kHz mono PCM WAV file by clicking the voice bubble center.
+/// Works for ALL Chinese dialects (Cantonese, Dongbei, Shaanxi, Taiwanese, Mandarin), English,
+/// and short clips — completely independent of Linux WeChat's limited `转文字` ASR!
+#[cfg(target_os = "linux")]
+pub async fn capture_wechat_voice_playback_wav(
+    win: u32,
+    rect: WindowRect,
+    rel_x: i32,
+    rel_y: i32,
+    duration_secs: u32,
+    out_wav: &Path,
+) -> Result<bool> {
+    use tokio::process::Command;
+
+    if let Some(parent) = out_wav.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::remove_file(out_wav);
+
+    let abs_x = rect.x + rel_x.clamp(4, rect.width as i32 - 4);
+    let abs_y = rect.y + rel_y.clamp(4, rect.height as i32 - 4);
+    let cap_secs = (duration_secs.clamp(1, 60) + 2).clamp(3, 62);
+    let tmp_wav = Path::new("/tmp").join(format!(
+        "yuzu_cap_{}.wav",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_file(&tmp_wav);
+    let quoted_tmp = tmp_wav.display().to_string().replace('\'', "'\\''");
+
+    let mut rec_child = Command::new("su")
+        .args([
+            "-s",
+            "/bin/sh",
+            "abc",
+            "-c",
+            &format!(
+                "export XDG_RUNTIME_DIR=/config/.XDG; timeout {cap_secs} parec --device=output.monitor --rate=16000 --channels=1 --format=s16le --file-format=wav '{quoted_tmp}'"
+            ),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+
+    tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+    let _ = Command::new("xdotool")
+        .args([
+            "windowactivate",
+            "--sync",
+            &win.to_string(),
+            "mousemove",
+            "--sync",
+            &abs_x.to_string(),
+            &abs_y.to_string(),
+            "click",
+            "1",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs((cap_secs as u64) + 3),
+        rec_child.wait(),
+    )
+    .await;
+
+    if wav_has_audible_signal(&tmp_wav) {
+        let copied = std::fs::copy(&tmp_wav, out_wav).is_ok();
+        let _ = std::fs::remove_file(&tmp_wav);
+        Ok(copied)
+    } else {
+        let _ = std::fs::remove_file(&tmp_wav);
+        Ok(false)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn capture_wechat_voice_playback_wav(
+    _win: u32,
+    _rect: WindowRect,
+    _rel_x: i32,
+    _rel_y: i32,
+    _duration_secs: u32,
+    _out_wav: &Path,
+) -> Result<bool> {
+    Ok(false)
+}
+
 /// Verifies that WeChat actually entered native voice-recording mode after clicking `((•))`
 /// by checking for the bright WeChat-green `#07C160` `↑` send button in the bottom-right strip.
 /// Prevents false-positive sends when WeChat pops up "未检查到麦克风设备".
@@ -1048,5 +1167,38 @@ mod tests {
             }
         }
         assert!(has_wechat_voice_recording_bar(&DynamicImage::ImageRgb8(rec)));
+    }
+
+    #[test]
+    fn verifies_pcm_wav_audibility_and_rejects_silence() {
+        let dir = std::env::temp_dir().join("yuzu_wav_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let make_wav = |name: &str, amp: i16| {
+            let p = dir.join(name);
+            let mut buf = Vec::with_capacity(44 + 2000);
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&(36u32 + 2000).to_le_bytes());
+            buf.extend_from_slice(b"WAVEfmt ");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&16000u32.to_le_bytes());
+            buf.extend_from_slice(&32000u32.to_le_bytes());
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&16u16.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&2000u32.to_le_bytes());
+            for i in 0..1000 {
+                let s = if i % 2 == 0 { amp } else { -amp };
+                buf.extend_from_slice(&s.to_le_bytes());
+            }
+            std::fs::write(&p, buf).unwrap();
+            p
+        };
+        let silent = make_wav("silent.wav", 0);
+        let speech = make_wav("speech.wav", 8500);
+        assert!(!wav_has_audible_signal(&silent));
+        assert!(wav_has_audible_signal(&speech));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

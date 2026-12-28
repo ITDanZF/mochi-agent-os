@@ -2437,7 +2437,7 @@ async fn run_live_skill_reply(
         let mut voice_wav_path: Option<PathBuf> = None;
         let mut voice_duration_secs: Option<f32> = None;
 
-        if let Some((trigger_reason, dialect)) = evaluate_voice_trigger(
+        if let Some((trigger_reason, text_dialect)) = evaluate_voice_trigger(
             cfg.voice.enabled,
             ev.target.allows_voice_reply(),
             driver.capabilities().supports_voice_send,
@@ -2445,6 +2445,11 @@ async fn run_live_skill_reply(
             ev.inbound_has_voice,
             &ev.text,
         ) {
+            let dialect = if !plan.reply_dialect.trim().is_empty() {
+                Some(plan.reply_dialect.trim().to_string())
+            } else {
+                text_dialect
+            };
             let (speech_text, follow_up_bubbles) = prepare_voice_and_text_delivery(
                 &owner_bubbles,
                 is_expert_run,
