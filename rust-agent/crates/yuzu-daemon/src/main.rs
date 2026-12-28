@@ -93,14 +93,23 @@ fn is_image_only_bubble(text: &str, has_images: bool) -> bool {
     cleaned.chars().count() <= 4
 }
 
-/// Computes adaptive quiet debounce window & hard max wait cap so humans can finish
-/// sending multi-bubble thoughts (or "image first, question second") before the agent replies.
-fn compute_debounce_window(chat_type: &str, latest_text: &str, image_only: bool) -> (Duration, Duration) {
-    if image_only {
+fn is_material_dump_bubble(text: &str, has_images: bool) -> bool {
+    if is_image_only_bubble(text, has_images) {
+        return true;
+    }
+    let t = text.trim();
+    t.chars().count() >= 80
+        || t.contains("【通知】")
+        || t.contains("【紧急通知】")
+        || t.contains("@所有人")
+}
+
+fn compute_debounce_window(chat_type: &str, latest_text: &str, material_dump: bool) -> (Duration, Duration) {
+    if material_dump {
         return if chat_type == "group" {
-            (Duration::from_secs(8), Duration::from_secs(18))
+            (Duration::from_secs(9), Duration::from_secs(20))
         } else {
-            (Duration::from_secs(6), Duration::from_secs(14))
+            (Duration::from_secs(9), Duration::from_secs(22))
         };
     }
     let incomplete = looks_incomplete_thought(latest_text);
@@ -431,14 +440,14 @@ impl LaneDispatcher {
                                             break;
                                         }
                                         let latest_text = batch.last().map(|e| e.text.as_str()).unwrap_or("");
-                                        let latest_img_only = batch
+                                        let latest_material_dump = batch
                                             .last()
-                                            .map(|e| is_image_only_bubble(&e.text, !e.image_paths.is_empty()))
+                                            .map(|e| is_material_dump_bubble(&e.text, !e.image_paths.is_empty()))
                                             .unwrap_or(false);
                                         let (quiet_dur, max_cap) = compute_debounce_window(
                                             &batch[0].target.chat_type,
                                             latest_text,
-                                            latest_img_only,
+                                            latest_material_dump,
                                         );
                                         let elapsed = batch_start.elapsed();
                                         if elapsed >= max_cap {
@@ -874,6 +883,7 @@ async fn handle_owner_zone_turn(
                     enable_memes: true,
                     enable_scroll_catchup: true,
                     introduced: false,
+                    auto_expert_on_serious: None,
                 };
                 if let Some(ex) = c.targets.iter_mut().find(|t| t.name == name) {
                     *ex = item;
@@ -913,6 +923,7 @@ async fn handle_owner_zone_turn(
                     enable_memes: true,
                     enable_scroll_catchup: true,
                     introduced: false,
+                    auto_expert_on_serious: None,
                 };
                 if let Some(ex) = c.targets.iter_mut().find(|t| t.name == name) {
                     *ex = item;
@@ -1149,42 +1160,60 @@ async fn run_live_skill_reply(
         );
         return;
     }
+    let mut retroactive_expert_on_recent = false;
     if expert_trigger == ExpertTrigger::ExplicitOnOnly {
-        expert_tracker.lock().expect("expert lock").arm(&cd_key);
-        let expert_tag = format_expert_ai_tag(&base_ai_tag);
-        let mut msg = vec![
-            "好呀，专家模式已开启～请直接发给我你要分析的消息、截图或问题吧！\n（答完这一次会自动恢复日常聊天；如果听完还有疑问，直接继续追问也会接着用专家模式为你解答）".to_string(),
-        ];
-        append_ai_tag(&mut msg, &expert_tag);
-        if allow_send {
-            let _ = state.memory.record_message(&ev.channel_id, &ev.target.name, "out", "Mochi", &msg[0]);
-            let _ = driver
-                .execute(ActionIntent::SendReply {
-                    thread_id: ev.target.name.clone(),
-                    thread_title: ev.target.name.clone(),
-                    segments: msg.clone(),
-                    mentions: Vec::new(),
-                    attachments: Vec::new(),
-                    ai_tag: None,
-                })
-                .await;
-            anti_loop.lock().expect("anti_loop lock").record_outbound(&cd_key, &msg, false);
+        if state
+            .memory
+            .has_recent_material_for_expert(&ev.channel_id, &ev.target.name, 180)
+        {
+            retroactive_expert_on_recent = true;
+            state.memory.add_trace_event(
+                &ev.channel_id,
+                tid,
+                "info",
+                "skill",
+                &ev.target.name,
+                "检测到补喊「开启专家模式」且近 3 分钟内刚收到图文资料 → 自动回溯时间线启动专家研判",
+                &serde_json::json!({"retroactive_expert": true}).to_string(),
+            );
+        } else {
+            expert_tracker.lock().expect("expert lock").arm(&cd_key);
+            let expert_tag = format_expert_ai_tag(&base_ai_tag);
+            let mut msg = vec![
+                "好呀，专家模式已开启～请直接发给我你要分析的消息、截图或问题吧！\n（答完这一次会自动恢复日常聊天；如果听完还有疑问，直接继续追问也会接着用专家模式为你解答）".to_string(),
+            ];
+            append_ai_tag(&mut msg, &expert_tag);
+            if allow_send {
+                let _ = state.memory.record_message(&ev.channel_id, &ev.target.name, "out", "Mochi", &msg[0]);
+                let _ = driver
+                    .execute(ActionIntent::SendReply {
+                        thread_id: ev.target.name.clone(),
+                        thread_title: ev.target.name.clone(),
+                        segments: msg.clone(),
+                        mentions: Vec::new(),
+                        attachments: Vec::new(),
+                        ai_tag: None,
+                    })
+                    .await;
+                anti_loop.lock().expect("anti_loop lock").record_outbound(&cd_key, &msg, false);
+            }
+            mark_all_seen(&state.memory, &ev);
+            state.memory.add_trace_event(
+                &ev.channel_id,
+                tid,
+                "info",
+                "skill",
+                &ev.target.name,
+                "已开启专家模式待命（等待对方发送需要研判的问题或截图）",
+                "{}",
+            );
+            return;
         }
-        mark_all_seen(&state.memory, &ev);
-        state.memory.add_trace_event(
-            &ev.channel_id,
-            tid,
-            "info",
-            "skill",
-            &ev.target.name,
-            "已开启专家模式待命（等待对方发送需要研判的问题或截图）",
-            "{}",
-        );
-        return;
     }
 
     let was_armed = expert_tracker.lock().expect("expert lock").take_armed(&cd_key);
     let mut is_expert_run = expert_trigger == ExpertTrigger::ExplicitOnWithQuery
+        || retroactive_expert_on_recent
         || was_armed
         || ev.target.skill_name == EXPERT_SKILL_NAME;
     let is_expert_followup_check = if is_expert_run {
@@ -1250,7 +1279,15 @@ async fn run_live_skill_reply(
     // 3. Compile trust-zone-isolated prompt with Persona SSOT + Active Skill full body
     let soul_ssot = state.persona.compile_soul_prompt("wechat-auto");
     let mut extra_prompt = cfg.persona_extra_prompt.clone();
-    if is_expert_followup_check {
+    let allow_auto_expert = ev.target.allows_auto_expert();
+    if retroactive_expert_on_recent {
+        if !extra_prompt.trim().is_empty() {
+            extra_prompt.push('\n');
+        }
+        extra_prompt.push_str(
+            "【自动回溯近期资料】对方刚刚先发了图片或文字资料，随后才补发本句「开启专家模式」。请直接结合上方[最近上下文滑窗]里刚收到的文字与历史关联图片（按需调用读图工具查看），把它们当作同一件事直接给出完整的专家模式研判（由深入浅 + 结尾大白话总结与关键提醒），不要再让对方重发资料！",
+        );
+    } else if is_expert_followup_check {
         if !extra_prompt.trim().is_empty() {
             extra_prompt.push('\n');
         }
@@ -1259,6 +1296,22 @@ async fn run_live_skill_reply(
              - 如果对方本轮是在对刚才专家模式的内容提出疑问、追问细节、补充条件或请求进一步解释，请直接返回 `{\"bubbles\":[],\"escalate_expert\":true}`，系统将无缝续用专家模式深度答疑；\n\
              - 如果对方只是表达感谢/好的/收尾，或者已经切换到新的日常闲聊话题，请按日常轻聊自然回复（或返回 skip 静默收尾），不要开启专家模式。",
         );
+    } else if !is_expert_run {
+        if !extra_prompt.trim().is_empty() {
+            extra_prompt.push('\n');
+        }
+        if allow_auto_expert {
+            extra_prompt.push_str(
+                "【严肃资料语义守门与自动交棒权限（私聊）】请结合图文与时间线自主判断当前消息性质：\n\
+                 1) 若对方发来的是政策/社区/村委/学校/公司正式通知、医保税务、合同账单、体检单或严肃复杂事务且**已经明确发问/求助**（即便没提“专家模式”四字），请直接返回 `{\"bubbles\":[],\"escalate_expert\":true}` 交由专家模式深度作答；\n\
+                 2) 若对方只是**单甩严肃资料/长截图但还没提问**（可能正在打字补充或准备喊专家模式），**严禁吐槽、调侃或发表情包**（meme_text 留空），只用 1 句温和克制的话确认收到并问是否还要补充或需开启「专家模式」详细拆解；\n\
+                 3) 若是日常闲聊、吐槽、搞笑表情包，则按正常轻快搭子模式回复（escalate_expert=false）。",
+            );
+        } else {
+            extra_prompt.push_str(
+                "【群聊严肃资料防吐槽护栏】当前为群聊，未显式提「专家模式」时不自动切长文专家模式（保持 escalate_expert=false）；但若群友发来正式严肃通知/政策/医疗/求助类图文，仍**严禁吐槽抖机灵或乱发表情包**（meme_text 留空），请正经克制回应；若是日常搞笑吐槽与梗图，则正常欢乐接梗。",
+            );
+        }
     }
     let mut mem_snap = state.memory.load_snapshot(
         zone,
@@ -1419,8 +1472,8 @@ async fn run_live_skill_reply(
         }
     };
 
-    // 4a. Expert Mode Follow-Up Handoff
-    if plan.escalate_expert && !is_expert_run {
+    // 4a. Expert Mode Follow-Up / Auto-Serious Handoff
+    if plan.escalate_expert && !is_expert_run && (is_expert_followup_check || allow_auto_expert) {
         if let Ok(expert_skill) =
             state
                 .skills
@@ -1429,13 +1482,18 @@ async fn run_live_skill_reply(
             is_expert_run = true;
             let expert_tag = format_expert_ai_tag(&base_ai_tag);
             let exp_tier = RouteTier::High;
+            let handoff_msg = if is_expert_followup_check {
+                "检测到对方对专家模式内容仍有疑问 → 自动续用专家模式（T3-high）深度答疑"
+            } else {
+                "检测到私聊严肃资料求助 → 自动交棒专家模式（T3-high）深度研判"
+            };
             state.memory.add_trace_event(
                 &ev.channel_id,
                 tid,
                 "info",
                 "skill",
                 &ev.target.name,
-                "检测到对方对专家模式内容仍有疑问 → 自动续用专家模式（T3-high）深度答疑",
+                handoff_msg,
                 &serde_json::json!({"handoff": "escalate_expert", "skill": expert_skill.name}).to_string(),
             );
             let mut exp_mem = state.memory.load_snapshot(
@@ -1746,6 +1804,7 @@ async fn run_live_skill_reply(
                         enable_memes: true,
                         enable_scroll_catchup: true,
                         introduced: false,
+                        auto_expert_on_serious: None,
                     });
                 }
             });
@@ -1825,6 +1884,7 @@ async fn run_live_skill_reply(
                             enable_memes: true,
                             enable_scroll_catchup: true,
                             introduced: true,
+                            auto_expert_on_serious: None,
                         });
                     }
                 });
@@ -1986,6 +2046,7 @@ async fn run_live_skill_reply(
                         enable_memes: true,
                         enable_scroll_catchup: true,
                         introduced: false,
+                        auto_expert_on_serious: None,
                     });
                 }
             }) {
@@ -2607,10 +2668,12 @@ mod tests {
         assert_eq!(q_done, Duration::from_secs(5));
 
         let (q_img_dm, cap_img_dm) = compute_debounce_window("user", "[对方发来一张表情包/图片]", true);
-        assert_eq!(q_img_dm, Duration::from_secs(6));
-        assert_eq!(cap_img_dm, Duration::from_secs(14));
+        assert_eq!(q_img_dm, Duration::from_secs(9));
+        assert_eq!(cap_img_dm, Duration::from_secs(22));
         assert!(is_image_only_bubble("[图片] [对方发来一张表情包/图片]", true));
         assert!(!is_image_only_bubble("你帮我看看这是什么意思", true));
+        assert!(is_material_dump_bubble("【紧急通知】接区委组织部通知，现需开展摸排", false));
+        assert!(!is_material_dump_bubble("今晚吃啥", false));
     }
 
     #[test]

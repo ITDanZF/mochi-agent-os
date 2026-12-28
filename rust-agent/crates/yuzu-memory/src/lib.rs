@@ -377,6 +377,51 @@ impl BrainMemoryStore {
         Ok((lines, media_paths))
     }
 
+    pub fn has_recent_material_for_expert(
+        &self,
+        channel_id: &str,
+        target: &str,
+        within_secs: i64,
+    ) -> bool {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let cutoff = (Local::now() - chrono::Duration::seconds(within_secs.max(10)))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT direction, content, media_paths_json FROM messages
+             WHERE channel_id = ?1 AND target = ?2 AND created_at >= ?3
+             ORDER BY id DESC LIMIT 10",
+        ) else {
+            return false;
+        };
+        let Ok(rows) = stmt.query_map(params![channel_id, target, cutoff], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2).unwrap_or_else(|_| "[]".into()),
+            ))
+        }) else {
+            return false;
+        };
+        for (dir, content, media_json) in rows.filter_map(|r| r.ok()) {
+            if dir == "out" {
+                if content.contains("专家模式") {
+                    return false;
+                }
+                continue;
+            }
+            let media: Vec<String> = serde_json::from_str(&media_json).unwrap_or_default();
+            if media.iter().any(|p| Path::new(p).exists()) {
+                return true;
+            }
+            let trimmed = content.trim();
+            if trimmed.chars().count() >= 40 && !trimmed.contains("专家模式") {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Returns the latest recorded message per distinct thread (OwnerZone 3rd-person awareness ONLY).
     pub fn recent_cross_thread_summary(&self, limit: usize) -> Vec<String> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");

@@ -431,6 +431,7 @@ async fn api_upsert_target(
                 enable_memes: payload.enable_memes,
                 enable_scroll_catchup: true,
                 introduced: false,
+                auto_expert_on_serious: None,
             };
 
             if let Some(existing) = cfg.targets.iter_mut().find(|t| t.name == name) {

@@ -308,6 +308,15 @@ pub struct MonitorTarget {
     pub enable_scroll_catchup: bool,
     #[serde(default)]
     pub introduced: bool,
+    #[serde(default)]
+    pub auto_expert_on_serious: Option<bool>,
+}
+
+impl MonitorTarget {
+    pub fn allows_auto_expert(&self) -> bool {
+        self.auto_expert_on_serious
+            .unwrap_or_else(|| self.chat_type != "group")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -506,6 +515,7 @@ fn default_targets() -> Vec<MonitorTarget> {
             enable_memes: true,
             enable_scroll_catchup: true,
             introduced: false,
+            auto_expert_on_serious: None,
         },
         MonitorTarget {
             name: "示例群聊".into(),
@@ -526,6 +536,7 @@ fn default_targets() -> Vec<MonitorTarget> {
             enable_memes: true,
             enable_scroll_catchup: true,
             introduced: false,
+            auto_expert_on_serious: None,
         },
     ]
 }
