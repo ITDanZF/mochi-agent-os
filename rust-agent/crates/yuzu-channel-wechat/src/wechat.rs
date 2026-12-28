@@ -7,9 +7,10 @@
 
 use crate::actor::{UiActorHandle, UiJob};
 use crate::inbox::{
-    clean_sidebar_row_title, crop_active_sidebar_preview, detect_unread_badges, dhash_hamming,
-    enumerate_sidebar_rows, header_matches_target, mask_non_text_bubbles,
-    preview_looks_like_self_reply, sidebar_row_matches_target, FrameDiffer, UnreadBadge,
+    calibrate_geometry_from_frame, clean_sidebar_row_title, crop_active_sidebar_preview,
+    detect_unread_badges, dhash_hamming, enumerate_sidebar_rows, header_matches_target,
+    mask_non_text_bubbles, preview_looks_like_self_reply, sidebar_row_matches_target, FrameDiffer,
+    UnreadBadge,
 };
 use crate::ocr::{OcrEngine, OcrLine, TesseractOcrEngine};
 use crate::x11::{
@@ -136,19 +137,22 @@ impl DriverRuntimeInner {
             .cloned()
     }
 
-    fn crop_header_region(&self, img: &image::DynamicImage) -> (image::DynamicImage, u32, u32) {
+    fn crop_header_region(
+        &self,
+        img: &image::DynamicImage,
+        geom: &UiGeometryConfig,
+    ) -> (image::DynamicImage, u32, u32) {
         let (w, h) = img.dimensions();
-        let header_left = self.geom.sidebar_right_px.min((w as f32 * 0.36) as u32);
+        let header_left = geom.sidebar_right_px.min((w as f32 * 0.45) as u32);
         // Linux WeChat 4.1 top window controls (pin/min/max/close) occupy y=0..36;
         // chat title text sits cleanly inside y=38..86, excluding the 3 right-side header icons (💬⌄ 📞 ⋯, ~168px).
-        let header_top = self.geom.header_top_px.max(38).min(h.saturating_sub(24));
-        let header_bottom = self
-            .geom
+        let header_top = geom.header_top_px.max(38).min(h.saturating_sub(24));
+        let header_bottom = geom
             .header_bottom_px
             .min((h as f32 * 0.14) as u32)
             .max(header_top + 36)
             .min(h);
-        let crop_x = (header_left + 8).min(w.saturating_sub(16));
+        let crop_x = (header_left + 4).min(w.saturating_sub(16));
         let crop_w = w.saturating_sub(crop_x + 168).max(40);
         let crop_h = header_bottom.saturating_sub(header_top).max(20);
         let crop = img.crop_imm(crop_x, header_top, crop_w, crop_h);
@@ -178,7 +182,8 @@ impl DriverRuntimeInner {
         if w < 520 {
             return Ok((WeChatState::LoginRequired, String::new()));
         }
-        let (header_img, _, _) = self.crop_header_region(&img);
+        let eff_geom = calibrate_geometry_from_frame(&img, &self.geom);
+        let (header_img, _, _) = self.crop_header_region(&img, &eff_geom);
         let hw = header_img.width();
         let header_lines = self.ocr.recognize(&header_img).await.unwrap_or_default();
         if Self::looks_like_login(&header_lines) && header_lines.len() <= 2 {
@@ -232,7 +237,8 @@ impl DriverRuntimeInner {
             });
         }
 
-        let badges: Vec<UnreadBadge> = detect_unread_badges(&img, &self.geom);
+        let eff_geom = calibrate_geometry_from_frame(&img, &self.geom);
+        let badges: Vec<UnreadBadge> = detect_unread_badges(&img, &eff_geom);
         // STRICT WHITELIST PRE-CHECK BEFORE CLICKING:
         // Only record unread badge click coordinates whose row title OCR matches an enabled whitelist entry!
         // Never blindly click service accounts, red-logo avatars, or non-whitelisted chats.
@@ -263,7 +269,7 @@ impl DriverRuntimeInner {
         }
         let mut unread_coords = whitelisted_unread_coords;
 
-        let (header_img, header_left, header_bottom) = self.crop_header_region(&img);
+        let (header_img, header_left, header_bottom) = self.crop_header_region(&img, &eff_geom);
         let hw = header_img.width();
         let header_lines = self.ocr.recognize(&header_img).await.unwrap_or_default();
         if Self::looks_like_login(&header_lines) && header_lines.len() <= 2 {
@@ -281,7 +287,7 @@ impl DriverRuntimeInner {
 
         // Refresh calibrated per-row 3rd-person global sidebar snapshot + Preview-Diff Auto-Switch
         // (catches whitelisted chats whose preview changed even WITHOUT a red dot, e.g. phone-read sync!)
-        self.refresh_visible_sidebar(&img, &badges).await;
+        self.refresh_visible_sidebar(&img, &badges, &eff_geom).await;
         {
             let active_canon = self.match_whitelist_canonical(&title);
             let wl_list: Vec<String> = self
@@ -418,7 +424,7 @@ impl DriverRuntimeInner {
             .map(|(s, _, _)| s.preview.trim().to_string())
             .unwrap_or_default();
         if active_sidebar_preview.is_empty() && is_whitelisted_chat {
-            if let Some(preview_crop) = crop_active_sidebar_preview(&img, &self.geom) {
+            if let Some(preview_crop) = crop_active_sidebar_preview(&img, &eff_geom) {
                 if let Ok(preview_lines) = self.ocr.recognize(&preview_crop).await {
                     active_sidebar_preview = preview_lines
                         .iter()
@@ -1099,8 +1105,13 @@ impl DriverRuntimeInner {
         self.capture_snapshot(true).await
     }
 
-    async fn refresh_visible_sidebar(&self, img: &image::DynamicImage, badges: &[UnreadBadge]) {
-        let rows = enumerate_sidebar_rows(img, &self.geom);
+    async fn refresh_visible_sidebar(
+        &self,
+        img: &image::DynamicImage,
+        badges: &[UnreadBadge],
+        geom: &UiGeometryConfig,
+    ) {
+        let rows = enumerate_sidebar_rows(img, geom);
         if rows.is_empty() {
             return;
         }

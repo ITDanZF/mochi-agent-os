@@ -74,7 +74,17 @@ pub fn preprocess_for_tesseract(img: &DynamicImage) -> DynamicImage {
     let pad = OCR_PAD_PX * OCR_SCALE;
     let mut out = GrayImage::from_pixel(sw + pad * 2, sh + pad * 2, Luma([255]));
     for (x, y, p) in upscaled.enumerate_pixels() {
-        let v = if is_dark {
+        let v = if is_wechat_green {
+            // WeChat active green row (#07C160, luma ~126) carries white text (luma ~235..255).
+            // Map green background directly to pure white (255) and bright white text to pure black (0).
+            if p[0] <= 175 {
+                255
+            } else if p[0] >= 215 {
+                0
+            } else {
+                (((215 - p[0]) as u32 * 255) / 40) as u8
+            }
+        } else if is_dark {
             let inv = 255u8.saturating_sub(p[0]);
             if inv >= 198 {
                 255
@@ -250,5 +260,21 @@ mod tests {
         // Background + padding become bright white, text becomes solid black
         assert_eq!(pre.get_pixel(0, 0)[0], 255);
         assert_eq!(pre.get_pixel(20 * OCR_SCALE + pad, 10 * OCR_SCALE + pad)[0], 0);
+    }
+
+    #[test]
+    fn wechat_green_active_row_maps_green_bg_to_white_and_white_text_to_black() {
+        let mut green = RgbImage::from_pixel(60, 24, Rgb([7, 193, 96]));
+        for y in 8..16 {
+            for x in 20..36 {
+                green.put_pixel(x, y, Rgb([248, 248, 248]));
+            }
+        }
+        let pre = preprocess_for_tesseract(&DynamicImage::ImageRgb8(green)).to_luma8();
+        let pad = OCR_PAD_PX * OCR_SCALE;
+        // Green background pixel becomes pure white (255) instead of dark gray
+        assert_eq!(pre.get_pixel(4 * OCR_SCALE + pad, 4 * OCR_SCALE + pad)[0], 255);
+        // White text on green becomes pure black (0)
+        assert_eq!(pre.get_pixel(28 * OCR_SCALE + pad, 12 * OCR_SCALE + pad)[0], 0);
     }
 }

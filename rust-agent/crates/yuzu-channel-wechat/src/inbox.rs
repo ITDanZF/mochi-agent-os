@@ -65,13 +65,62 @@ impl FrameDiffer {
     }
 }
 
+/// Dynamically calibrates the sidebar right boundary (and nav rail width) from the live frame
+/// by locating the active WeChat green selection bar (`#07C160`) or sidebar vertical divider.
+/// Prevents header title clipping (e.g. cutting the leading prefix off a chat title) whenever the user
+/// drags the sidebar narrower/wider or resizes the WeChat window.
+pub fn calibrate_geometry_from_frame(
+    img: &DynamicImage,
+    base: &UiGeometryConfig,
+) -> UiGeometryConfig {
+    let (w, h) = img.dimensions();
+    if w < 520 || h < 240 {
+        return base.clone();
+    }
+    let rgb = img.to_rgb8();
+    let max_scan_x = ((w as f32 * 0.45) as u32).min(460).min(w.saturating_sub(1));
+    let mut col_green = vec![0u32; (max_scan_x + 1) as usize];
+    for y in (72..h.saturating_sub(24)).step_by(3) {
+        for x in 40..=max_scan_x {
+            let p = rgb.get_pixel(x, y);
+            let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+            if g >= 130 && (g - r) >= 50 && (g - b) >= 25 {
+                col_green[x as usize] += 1;
+            }
+        }
+    }
+
+    // Active sidebar row is ~65px tall (~21 sampled rows at step 3); require >= 8 green samples per column.
+    let mut left_edge: Option<u32> = None;
+    let mut right_edge: Option<u32> = None;
+    for (x, &cnt) in col_green.iter().enumerate().skip(40) {
+        if cnt >= 8 {
+            if left_edge.is_none() {
+                left_edge = Some(x as u32);
+            }
+            right_edge = Some(x as u32);
+        }
+    }
+
+    let mut eff = base.clone();
+    if let (Some(lx), Some(rx)) = (left_edge, right_edge) {
+        if rx >= lx + 110 && rx <= max_scan_x {
+            eff.sidebar_right_px = rx + 1;
+            if (44..=96).contains(&lx) {
+                eff.nav_rail_width_px = lx;
+            }
+        }
+    }
+    eff
+}
+
 /// Scans the left session sidebar for WeChat unread red badges strictly in the top-right
 /// corner of each row's avatar (avoiding red-logo avatar false positives), and returns the
 /// row's title crop rect so the caller can OCR and verify whitelist BEFORE clicking.
 pub fn detect_unread_badges(img: &DynamicImage, geom: &UiGeometryConfig) -> Vec<UnreadBadge> {
     let (w, h) = img.dimensions();
     let list_left = geom.nav_rail_width_px.min(w.saturating_sub(1));
-    let list_right = geom.sidebar_right_px.min((w as f32 * 0.36) as u32).min(w);
+    let list_right = geom.sidebar_right_px.min((w as f32 * 0.46) as u32).min(w);
     // Calibrated on Linux WeChat 4.1 (856x936): search bar ends at y=80, Row 0 starts at y=81, exact row height=65px
     let list_top = 81u32.min(h.saturating_sub(1));
     let row_h = geom.session_row_height_px.clamp(64, 66);
@@ -135,7 +184,7 @@ pub struct SidebarRowCrop {
 pub fn enumerate_sidebar_rows(img: &DynamicImage, geom: &UiGeometryConfig) -> Vec<SidebarRowCrop> {
     let (w, h) = img.dimensions();
     let list_left = geom.nav_rail_width_px.min(w.saturating_sub(1));
-    let list_right = geom.sidebar_right_px.min((w as f32 * 0.36) as u32).min(w);
+    let list_right = geom.sidebar_right_px.min((w as f32 * 0.46) as u32).min(w);
     // Calibrated pixel-exact on Linux WeChat 4.1: Row 0 spans y=81..145 (exact height 65px)
     let list_top = 81u32.min(h.saturating_sub(1));
     let row_h = 65u32;
@@ -293,7 +342,7 @@ pub fn dhash_hamming(a: u64, b: u64) -> u32 {
 pub fn crop_active_sidebar_preview(img: &DynamicImage, geom: &UiGeometryConfig) -> Option<DynamicImage> {
     let (w, h) = img.dimensions();
     let list_left = geom.nav_rail_width_px.min(w.saturating_sub(1));
-    let list_right = geom.sidebar_right_px.min((w as f32 * 0.36) as u32).min(w);
+    let list_right = geom.sidebar_right_px.min((w as f32 * 0.46) as u32).min(w);
     let list_top = 80u32.min(h.saturating_sub(1));
     let row_h = geom.session_row_height_px.max(66);
     if list_right <= list_left + 90 || h <= list_top + row_h {
@@ -630,8 +679,8 @@ mod tests {
     #[test]
     fn header_match_allows_group_count_but_blocks_prefix_collisions() {
         assert!(header_matches_target("文件传输助手", "文件传输助手"));
-        assert!(header_matches_target("示例群聊 (6)", "示例群聊"));
-        assert!(header_matches_target("示例群聊（12）", "示例群聊"));
+        assert!(header_matches_target("研发交流群 (6)", "研发交流群"));
+        assert!(header_matches_target("研发交流群（12）", "研发交流群"));
         assert!(!header_matches_target("张三丰", "张三"));
         assert!(!header_matches_target("", "文件传输助手"));
     }
@@ -639,10 +688,10 @@ mod tests {
     #[test]
     fn sidebar_row_matcher_rejects_non_whitelist_service_accounts() {
         assert!(sidebar_row_matches_target("文件传输助手 11:05", "文件传输助手"));
-        assert!(sidebar_row_matches_target("示例群聊", "示例群聊"));
+        assert!(sidebar_row_matches_target("研发交流群", "研发交流群"));
         assert!(!sidebar_row_matches_target("深圳社保 17:25", "文件传输助手"));
-        assert!(!sidebar_row_matches_target("雀巢专业在线", "示例群聊"));
-        assert!(!sidebar_row_matches_target("爱婴岛官方", "示例群聊"));
+        assert!(!sidebar_row_matches_target("雀巢专业在线", "研发交流群"));
+        assert!(!sidebar_row_matches_target("爱婴岛官方", "研发交流群"));
     }
 
     #[test]
@@ -765,5 +814,21 @@ mod tests {
         // Shiba sticker & B&W panda sticker completely painted over with dark canvas (28,28,28)
         assert_eq!(*out.get_pixel(70, 120), Rgb([28, 28, 28]));
         assert_eq!(*out.get_pixel(60, 240), Rgb([28, 28, 28]));
+    }
+
+    #[test]
+    fn calibrates_narrow_dragged_sidebar_right_edge_from_active_green_row() {
+        let mut rgb = RgbImage::from_pixel(887, 640, Rgb([25, 25, 25]));
+        // Draw active WeChat green sidebar row spanning x=64..258, y=81..146
+        for y in 81..146 {
+            for x in 64..258 {
+                rgb.put_pixel(x, y, Rgb([7, 193, 96]));
+            }
+        }
+        let base = UiGeometryConfig::default();
+        assert_eq!(base.sidebar_right_px, 312);
+        let eff = calibrate_geometry_from_frame(&DynamicImage::ImageRgb8(rgb), &base);
+        assert_eq!(eff.sidebar_right_px, 258);
+        assert_eq!(eff.nav_rail_width_px, 64);
     }
 }
