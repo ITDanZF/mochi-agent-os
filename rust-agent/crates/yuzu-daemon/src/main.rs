@@ -121,6 +121,124 @@ fn compute_debounce_window(chat_type: &str, latest_text: &str, image_only: bool)
     }
 }
 
+const EXPERT_SKILL_NAME: &str = "wechat-expert-advisor";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpertTrigger {
+    None,
+    ExplicitOff,
+    ExplicitOnOnly,
+    ExplicitOnWithQuery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpertSessionState {
+    Armed(Instant),
+    CompletedJustNow(Instant),
+}
+
+#[derive(Default)]
+struct ExpertModeTracker {
+    sessions: HashMap<String, ExpertSessionState>,
+}
+
+impl ExpertModeTracker {
+    const ARMED_TTL: Duration = Duration::from_secs(15 * 60);
+    const FOLLOWUP_TTL: Duration = Duration::from_secs(20 * 60);
+
+    fn arm(&mut self, key: &str) {
+        self.sessions
+            .insert(key.to_string(), ExpertSessionState::Armed(Instant::now()));
+    }
+
+    fn mark_completed(&mut self, key: &str) {
+        self.sessions.insert(
+            key.to_string(),
+            ExpertSessionState::CompletedJustNow(Instant::now()),
+        );
+    }
+
+    fn clear(&mut self, key: &str) {
+        self.sessions.remove(key);
+    }
+
+    fn take_armed(&mut self, key: &str) -> bool {
+        if let Some(ExpertSessionState::Armed(t)) = self.sessions.get(key).copied() {
+            self.sessions.remove(key);
+            return t.elapsed() <= Self::ARMED_TTL;
+        }
+        false
+    }
+
+    fn is_completed_just_now(&mut self, key: &str) -> bool {
+        if let Some(ExpertSessionState::CompletedJustNow(t)) = self.sessions.get(key).copied() {
+            if t.elapsed() <= Self::FOLLOWUP_TTL {
+                return true;
+            }
+            self.sessions.remove(key);
+        }
+        false
+    }
+}
+
+fn detect_expert_trigger(text: &str, has_images: bool) -> ExpertTrigger {
+    let t = text.trim();
+    let low = t.to_lowercase();
+    const OFF_CUES: &[&str] = &[
+        "关闭专家模式",
+        "退出专家模式",
+        "结束专家模式",
+        "取消专家模式",
+        "不用专家模式",
+        "/expert off",
+    ];
+    if OFF_CUES.iter().any(|c| low.contains(c)) {
+        return ExpertTrigger::ExplicitOff;
+    }
+
+    let mentions_expert = t.contains("专家模式") || low.starts_with("/expert");
+    if !mentions_expert {
+        return ExpertTrigger::None;
+    }
+
+    let mut remainder = low
+        .replace("/expert on", "")
+        .replace("/expert", "")
+        .replace("专家模式", "");
+    for filler in [
+        "请帮我", "帮我", "请你", "麻烦", "给我", "我要", "我想", "我想用", "我想开启",
+        "开启", "启动", "打开", "启用", "进入", "切换到", "切换", "使用", "采用",
+        "回复我", "回复", "回答我", "回答", "一下", "吧", "呀", "哦", "呢", "的",
+        "用", "来", "请", "把", "现在", "开始", "模式", "on",
+    ] {
+        remainder = remainder.replace(filler, "");
+    }
+    let substantive: String = remainder
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '，' | '。' | ',' | '.' | '！' | '!' | '？' | '?' | '：' | ':' | '～' | '~' | '“' | '”' | '"' | '（' | '）' | '(' | ')'))
+        .collect();
+
+    if !has_images && substantive.chars().count() <= 2 {
+        ExpertTrigger::ExplicitOnOnly
+    } else {
+        ExpertTrigger::ExplicitOnWithQuery
+    }
+}
+
+fn format_expert_ai_tag(base_tag: &str) -> String {
+    let stripped = base_tag
+        .trim()
+        .trim_matches(|c| matches!(c, '【' | '】' | '[' | ']'))
+        .trim();
+    if stripped.is_empty() {
+        "【专家模式】".into()
+    } else if stripped.contains("专家模式") {
+        format!("【{stripped}】")
+    } else {
+        format!("【{stripped} · 专家模式】")
+    }
+}
+
 /// Formats actionable, root-cause-specific diagnostics for OwnerZone generation failures.
 fn format_owner_generation_error(err: &str) -> String {
     let low = err.to_lowercase();
@@ -238,6 +356,7 @@ struct LaneDispatcher {
     sandbox: Arc<SandboxExecutor>,
     cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
     anti_loop: Arc<Mutex<AntiLoopGuard>>,
+    expert_tracker: Arc<Mutex<ExpertModeTracker>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
     requeue_tx: mpsc::UnboundedSender<CanonicalEvent>,
     cancel: CancellationToken,
@@ -258,6 +377,7 @@ impl LaneDispatcher {
             sandbox,
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
             anti_loop: Arc::new(Mutex::new(AntiLoopGuard::default())),
+            expert_tracker: Arc::new(Mutex::new(ExpertModeTracker::default())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             requeue_tx,
             cancel,
@@ -287,6 +407,7 @@ impl LaneDispatcher {
                 let sandbox = self.sandbox.clone();
                 let cooldowns = self.cooldowns.clone();
                 let anti_loop = self.anti_loop.clone();
+                let expert_tracker = self.expert_tracker.clone();
                 let in_flight = self.in_flight.clone();
                 let requeue_tx = self.requeue_tx.clone();
                 let cancel = self.cancel.clone();
@@ -395,7 +516,7 @@ impl LaneDispatcher {
                                 }
 
                                 if let Some(driver) = drivers.get(&merged.channel_id) {
-                                    handle_lane_event(&state, driver, &sandbox, &cooldowns, &anti_loop, &requeue_tx, merged).await;
+                                    handle_lane_event(&state, driver, &sandbox, &cooldowns, &anti_loop, &expert_tracker, &requeue_tx, merged).await;
                                 } else {
                                     warn!(channel = %merged.channel_id, "no registered driver for lane event");
                                 }
@@ -461,6 +582,7 @@ async fn handle_lane_event(
     sandbox: &Arc<SandboxExecutor>,
     cooldowns: &Arc<Mutex<HashMap<String, Instant>>>,
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
+    expert_tracker: &Arc<Mutex<ExpertModeTracker>>,
     requeue_tx: &mpsc::UnboundedSender<CanonicalEvent>,
     ev: LaneEvent,
 ) {
@@ -518,7 +640,7 @@ async fn handle_lane_event(
     match zone {
         TrustZoneKind::OwnerZone => {
             let ctx = TrustContext::<OwnerZone>::owner(&trace_id, &ev.channel_id, &ev.target.name, "owner");
-            handle_owner_zone_turn(&ctx, state, driver, sandbox, anti_loop, requeue_tx, ev).await;
+            handle_owner_zone_turn(&ctx, state, driver, sandbox, anti_loop, expert_tracker, requeue_tx, ev).await;
         }
         TrustZoneKind::UntrustedZone => {
             // Anti-Loop Guard #2: 5-minute unprompted group reply cap (prevents bot-vs-bot loops)
@@ -583,7 +705,7 @@ async fn handle_lane_event(
                 &ev.target.name,
                 "peer",
             );
-            handle_untrusted_zone_turn(&ctx, state, driver, cooldowns, anti_loop, ev).await;
+            handle_untrusted_zone_turn(&ctx, state, driver, cooldowns, anti_loop, expert_tracker, ev).await;
         }
     }
 }
@@ -595,6 +717,7 @@ async fn handle_owner_zone_turn(
     driver: &Arc<dyn ChannelDriver>,
     sandbox: &Arc<SandboxExecutor>,
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
+    expert_tracker: &Arc<Mutex<ExpertModeTracker>>,
     requeue_tx: &mpsc::UnboundedSender<CanonicalEvent>,
     ev: LaneEvent,
 ) {
@@ -867,6 +990,7 @@ async fn handle_owner_zone_turn(
         driver,
         None,
         anti_loop,
+        expert_tracker,
         Some(requeue_tx),
         ev,
         true,
@@ -882,6 +1006,7 @@ async fn handle_untrusted_zone_turn(
     driver: &Arc<dyn ChannelDriver>,
     cooldowns: &Arc<Mutex<HashMap<String, Instant>>>,
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
+    expert_tracker: &Arc<Mutex<ExpertModeTracker>>,
     ev: LaneEvent,
 ) {
     if let Some(reason) = detect_sensitive_intent(&ev.text) {
@@ -906,6 +1031,7 @@ async fn handle_untrusted_zone_turn(
         driver,
         Some(cooldowns),
         anti_loop,
+        expert_tracker,
         None,
         ev,
         allow_send,
@@ -977,6 +1103,7 @@ async fn run_live_skill_reply(
     driver: &Arc<dyn ChannelDriver>,
     cooldowns: Option<&Arc<Mutex<HashMap<String, Instant>>>>,
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
+    expert_tracker: &Arc<Mutex<ExpertModeTracker>>,
     requeue_tx: Option<&mpsc::UnboundedSender<CanonicalEvent>>,
     ev: LaneEvent,
     allow_send: bool,
@@ -984,10 +1111,99 @@ async fn run_live_skill_reply(
     let cfg = state.config_store.get();
     let snap = state.model_manager.active_snapshot();
     let tid = &ev.trace_id;
+    let cd_key = format!("{}::{}", ev.channel_id, ev.target.name);
+    let base_ai_tag = if ev.target.ai_tag.is_empty() {
+        cfg.default_ai_tag.clone()
+    } else {
+        ev.target.ai_tag.clone()
+    };
+
+    let expert_trigger = detect_expert_trigger(&ev.text, !ev.image_paths.is_empty());
+    if expert_trigger == ExpertTrigger::ExplicitOff {
+        expert_tracker.lock().expect("expert lock").clear(&cd_key);
+        let mut msg = vec!["好嘞，专家模式已关闭，切回日常聊天模式啦～".to_string()];
+        append_ai_tag(&mut msg, &base_ai_tag);
+        if allow_send {
+            let _ = state.memory.record_message(&ev.channel_id, &ev.target.name, "out", "Mochi", &msg[0]);
+            let _ = driver
+                .execute(ActionIntent::SendReply {
+                    thread_id: ev.target.name.clone(),
+                    thread_title: ev.target.name.clone(),
+                    segments: msg.clone(),
+                    mentions: Vec::new(),
+                    attachments: Vec::new(),
+                    ai_tag: None,
+                })
+                .await;
+            anti_loop.lock().expect("anti_loop lock").record_outbound(&cd_key, &msg, false);
+        }
+        mark_all_seen(&state.memory, &ev);
+        state.memory.add_trace_event(
+            &ev.channel_id,
+            tid,
+            "info",
+            "skill",
+            &ev.target.name,
+            "已退出专家模式，恢复日常轻聊",
+            "{}",
+        );
+        return;
+    }
+    if expert_trigger == ExpertTrigger::ExplicitOnOnly {
+        expert_tracker.lock().expect("expert lock").arm(&cd_key);
+        let expert_tag = format_expert_ai_tag(&base_ai_tag);
+        let mut msg = vec![
+            "好呀，专家模式已开启～请直接发给我你要分析的消息、截图或问题吧！\n（答完这一次会自动恢复日常聊天；如果听完还有疑问，直接继续追问也会接着用专家模式为你解答）".to_string(),
+        ];
+        append_ai_tag(&mut msg, &expert_tag);
+        if allow_send {
+            let _ = state.memory.record_message(&ev.channel_id, &ev.target.name, "out", "Mochi", &msg[0]);
+            let _ = driver
+                .execute(ActionIntent::SendReply {
+                    thread_id: ev.target.name.clone(),
+                    thread_title: ev.target.name.clone(),
+                    segments: msg.clone(),
+                    mentions: Vec::new(),
+                    attachments: Vec::new(),
+                    ai_tag: None,
+                })
+                .await;
+            anti_loop.lock().expect("anti_loop lock").record_outbound(&cd_key, &msg, false);
+        }
+        mark_all_seen(&state.memory, &ev);
+        state.memory.add_trace_event(
+            &ev.channel_id,
+            tid,
+            "info",
+            "skill",
+            &ev.target.name,
+            "已开启专家模式待命（等待对方发送需要研判的问题或截图）",
+            "{}",
+        );
+        return;
+    }
+
+    let was_armed = expert_tracker.lock().expect("expert lock").take_armed(&cd_key);
+    let mut is_expert_run = expert_trigger == ExpertTrigger::ExplicitOnWithQuery
+        || was_armed
+        || ev.target.skill_name == EXPERT_SKILL_NAME;
+    let is_expert_followup_check = if is_expert_run {
+        false
+    } else {
+        expert_tracker
+            .lock()
+            .expect("expert lock")
+            .is_completed_just_now(&cd_key)
+    };
 
     // 1. Mandatory Skill activation (full SKILL.md body)
+    let requested_skill_override = if is_expert_run {
+        EXPERT_SKILL_NAME
+    } else {
+        ev.target.skill_name.as_str()
+    };
     let skill = match state.skills.resolve_reply_skill(
-        &ev.target.skill_name,
+        requested_skill_override,
         &cfg.default_reply_skill,
         zone,
     ) {
@@ -1008,10 +1224,10 @@ async fn run_live_skill_reply(
     };
 
     // 2. Classify question difficulty -> Neon Low / Medium / High / XHigh
-    let ai_tag = if ev.target.ai_tag.is_empty() {
-        cfg.default_ai_tag.clone()
+    let ai_tag = if is_expert_run {
+        format_expert_ai_tag(&base_ai_tag)
     } else {
-        ev.target.ai_tag.clone()
+        base_ai_tag.clone()
     };
     // Only genuine urgent/fault keywords force High priority; normal mentions should NOT force High!
     const URGENT_KEYWORDS: &[&str] = &["救命", "紧急", "故障", "崩溃", "线上事故"];
@@ -1023,13 +1239,27 @@ async fn run_live_skill_reply(
         has_image: !ev.image_paths.is_empty(),
         is_high_priority: URGENT_KEYWORDS.iter().any(|k| ev.text.contains(k)),
         ai_tag: ai_tag.clone(),
-        enable_memes: ev.target.enable_memes,
+        enable_memes: ev.target.enable_memes && !is_expert_run,
         multi_bubble: ev.target.multi_bubble,
     };
-    let tier = classify_tier(&turn, snap.enable_tiered_routing).apply_policy(&ev.target.model_policy);
+    let mut tier = classify_tier(&turn, snap.enable_tiered_routing).apply_policy(&ev.target.model_policy);
+    if is_expert_run && matches!(tier, RouteTier::Low | RouteTier::Medium) {
+        tier = RouteTier::High;
+    }
 
     // 3. Compile trust-zone-isolated prompt with Persona SSOT + Active Skill full body
     let soul_ssot = state.persona.compile_soul_prompt("wechat-auto");
+    let mut extra_prompt = cfg.persona_extra_prompt.clone();
+    if is_expert_followup_check {
+        if !extra_prompt.trim().is_empty() {
+            extra_prompt.push('\n');
+        }
+        extra_prompt.push_str(
+            "【专家模式单次结束与追问续用判断】上一轮你刚以「专家模式」给出了深度解读（单次专家模式已完成并默认结束）。请结合时间线与上一轮内容自主判断：\n\
+             - 如果对方本轮是在对刚才专家模式的内容提出疑问、追问细节、补充条件或请求进一步解释，请直接返回 `{\"bubbles\":[],\"escalate_expert\":true}`，系统将无缝续用专家模式深度答疑；\n\
+             - 如果对方只是表达感谢/好的/收尾，或者已经切换到新的日常闲聊话题，请按日常轻聊自然回复（或返回 skip 静默收尾），不要开启专家模式。",
+        );
+    }
     let mut mem_snap = state.memory.load_snapshot(
         zone,
         &soul_ssot,
@@ -1037,7 +1267,7 @@ async fn run_live_skill_reply(
         skill.name.clone(),
         skill.body.clone(),
         state.skills.render_frontmatter_catalog(),
-        cfg.persona_extra_prompt.clone(),
+        extra_prompt,
     );
     if zone == TrustZoneKind::OwnerZone {
         mem_snap.global_overview = Some(
@@ -1099,9 +1329,14 @@ async fn run_live_skill_reply(
         tier,
         timeout_secs: snap.profile.smart_timeout,
         temperature: snap.profile.temperature,
-        max_tokens: snap.profile.max_tokens,
+        max_tokens: if is_expert_run {
+            snap.profile.max_tokens.max(1200)
+        } else {
+            snap.profile.max_tokens
+        },
         image_paths: ev.image_paths.clone(),
         history_image_paths: history_images.clone(),
+        enable_tools: is_expert_run,
     };
     let resp = match state.model_manager.invoke(req).await {
         Ok(r) => r,
@@ -1184,6 +1419,126 @@ async fn run_live_skill_reply(
         }
     };
 
+    // 4a. Expert Mode Follow-Up Handoff
+    if plan.escalate_expert && !is_expert_run {
+        if let Ok(expert_skill) =
+            state
+                .skills
+                .resolve_reply_skill(EXPERT_SKILL_NAME, &cfg.default_reply_skill, zone)
+        {
+            is_expert_run = true;
+            let expert_tag = format_expert_ai_tag(&base_ai_tag);
+            let exp_tier = RouteTier::High;
+            state.memory.add_trace_event(
+                &ev.channel_id,
+                tid,
+                "info",
+                "skill",
+                &ev.target.name,
+                "检测到对方对专家模式内容仍有疑问 → 自动续用专家模式（T3-high）深度答疑",
+                &serde_json::json!({"handoff": "escalate_expert", "skill": expert_skill.name}).to_string(),
+            );
+            let mut exp_mem = state.memory.load_snapshot(
+                zone,
+                &soul_ssot,
+                &ev.target.name,
+                expert_skill.name.clone(),
+                expert_skill.body.clone(),
+                state.skills.render_frontmatter_catalog(),
+                cfg.persona_extra_prompt.clone(),
+            );
+            if zone == TrustZoneKind::OwnerZone {
+                exp_mem.global_overview = mem_snap.global_overview.clone();
+            }
+            let (exp_recent, exp_history_images) = state
+                .memory
+                .recent_turns_with_media(&ev.channel_id, &ev.target.name, exp_tier.history_window())
+                .unwrap_or_default();
+            let exp_compiled = state.compiler.compile(
+                zone,
+                &exp_mem,
+                &ev.channel_id,
+                &ev.target.name,
+                &ev.target.chat_type,
+                &ev.target.custom_note,
+                &exp_recent,
+                &UntrustedData::new(
+                    format!("{}:{}:{}", ev.channel_id, ev.target.chat_type, ev.target.name),
+                    &ev.text,
+                ),
+                snap.capabilities.supports_vision,
+                exp_tier,
+                &expert_tag,
+            );
+            let exp_req = ModelRequest {
+                system_prompt: exp_compiled.system_prompt,
+                user_prompt: exp_compiled.user_prompt,
+                tier: exp_tier,
+                timeout_secs: snap.profile.smart_timeout,
+                temperature: snap.profile.temperature,
+                max_tokens: snap.profile.max_tokens.max(1200),
+                image_paths: ev.image_paths.clone(),
+                history_image_paths: exp_history_images,
+                enable_tools: true,
+            };
+            let mut exp_turn = turn.clone();
+            exp_turn.ai_tag = expert_tag;
+            exp_turn.enable_memes = false;
+            match state.model_manager.invoke(exp_req).await {
+                Ok(exp_resp) => {
+                    if let Ok(exp_plan) = parse_llm_reply_json(
+                        &exp_resp.text,
+                        &exp_turn,
+                        exp_tier,
+                        format!("{}:{}", exp_resp.provider_id, exp_resp.model_name),
+                        expert_skill.name.clone(),
+                        resp.latency_ms + exp_resp.latency_ms,
+                    ) {
+                        state.memory.add_trace_event(
+                            &ev.channel_id,
+                            tid,
+                            "info",
+                            "llm",
+                            &ev.target.name,
+                            &format!(
+                                "专家模式续答返回成功：{}（effort={}，耗时 {}ms）",
+                                exp_resp.model_name, exp_resp.effort, exp_resp.latency_ms
+                            ),
+                            &serde_json::json!({
+                                "provider": exp_resp.provider_id,
+                                "model": exp_resp.model_name,
+                                "effort": exp_resp.effort,
+                                "latency_ms": exp_resp.latency_ms,
+                                "expert_followup": true,
+                            })
+                            .to_string(),
+                        );
+                        plan = exp_plan;
+                    }
+                }
+                Err(e) => {
+                    error!(target = %ev.target.name, error = %e, "expert follow-up generation failed");
+                    state.memory.add_trace_event(
+                        &ev.channel_id,
+                        tid,
+                        "error",
+                        "llm",
+                        &ev.target.name,
+                        &format!("专家模式续答失败：{e}"),
+                        "{}",
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    if is_expert_run {
+        expert_tracker.lock().expect("expert lock").mark_completed(&cd_key);
+    } else if is_expert_followup_check {
+        expert_tracker.lock().expect("expert lock").clear(&cd_key);
+    }
+
     // 4b. 1-hop Self-Escalation: if a lightweight Helium/Flash reply explicitly marks
     // `"escalate": true` and target policy permits flagship escalation, silently upgrade once to T3-high (Neon).
     if plan.escalate
@@ -1233,6 +1588,7 @@ async fn run_live_skill_reply(
             max_tokens: snap.profile.max_tokens,
             image_paths: ev.image_paths.clone(),
             history_image_paths: esc_history_images,
+            enable_tools: is_expert_run,
         };
         if let Ok(esc_resp) = state.model_manager.invoke(esc_req).await {
             if let Ok(esc_plan) = parse_llm_reply_json(
@@ -2264,6 +2620,33 @@ mod tests {
 
         let a = format_owner_generation_error("agy CLI 返回错误: 401 unauthorized");
         assert!(a.contains("重新登录"));
+    }
+
+    #[test]
+    fn expert_mode_triggers_and_single_turn_followup_lifecycle() {
+        assert_eq!(detect_expert_trigger("开启专家模式", false), ExpertTrigger::ExplicitOnOnly);
+        assert_eq!(detect_expert_trigger("请启用专家模式回复", false), ExpertTrigger::ExplicitOnOnly);
+        assert_eq!(
+            detect_expert_trigger("用专家模式帮我看看上面这条通知什么意思", false),
+            ExpertTrigger::ExplicitOnWithQuery
+        );
+        assert_eq!(
+            detect_expert_trigger("开启专家模式", true),
+            ExpertTrigger::ExplicitOnWithQuery
+        );
+        assert_eq!(detect_expert_trigger("关闭专家模式", false), ExpertTrigger::ExplicitOff);
+        assert_eq!(detect_expert_trigger("今晚吃啥", false), ExpertTrigger::None);
+        assert_eq!(format_expert_ai_tag("【Mochi Agent】"), "【Mochi Agent · 专家模式】");
+
+        let mut tracker = ExpertModeTracker::default();
+        tracker.arm("wechat::family");
+        assert!(tracker.take_armed("wechat::family"));
+        assert!(!tracker.take_armed("wechat::family"));
+
+        tracker.mark_completed("wechat::family");
+        assert!(tracker.is_completed_just_now("wechat::family"));
+        tracker.clear("wechat::family");
+        assert!(!tracker.is_completed_just_now("wechat::family"));
     }
 
     #[test]

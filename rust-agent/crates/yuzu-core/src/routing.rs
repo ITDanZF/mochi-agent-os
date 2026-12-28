@@ -144,6 +144,8 @@ pub struct ReplyPlan {
     pub engine: String,
     pub skill_used: String,
     pub escalate: bool,
+    #[serde(default)]
+    pub escalate_expert: bool,
     pub sensitive: bool,
     pub sensitive_reason: Option<String>,
     pub latency_ms: u64,
@@ -270,6 +272,8 @@ struct RawLlmJson {
     skip_reason: String,
     #[serde(default)]
     escalate: bool,
+    #[serde(default)]
+    escalate_expert: bool,
 }
 
 pub fn parse_llm_reply_json(
@@ -282,6 +286,28 @@ pub fn parse_llm_reply_json(
 ) -> anyhow::Result<ReplyPlan> {
     let cleaned = extract_json_block(raw);
     if let Ok(parsed) = serde_json::from_str::<RawLlmJson>(&cleaned) {
+        if parsed.escalate_expert {
+            return Ok(ReplyPlan {
+                bubbles: Vec::new(),
+                mentions: Vec::new(),
+                meme_text: String::new(),
+                meme_expr: "happy".into(),
+                cross_actions: Vec::new(),
+                inspect_targets: Vec::new(),
+                config_actions: Vec::new(),
+                skip: false,
+                skip_reason: String::new(),
+                tier: tier.as_str().into(),
+                effort: tier.effort_str().into(),
+                engine,
+                skill_used,
+                escalate: false,
+                escalate_expert: true,
+                sensitive: false,
+                sensitive_reason: None,
+                latency_ms,
+            });
+        }
         if parsed.skip {
             return Ok(ReplyPlan {
                 bubbles: Vec::new(),
@@ -302,6 +328,7 @@ pub fn parse_llm_reply_json(
                 engine,
                 skill_used,
                 escalate: false,
+                escalate_expert: false,
                 sensitive: false,
                 sensitive_reason: None,
                 latency_ms,
@@ -412,6 +439,7 @@ pub fn parse_llm_reply_json(
                 engine,
                 skill_used,
                 escalate: parsed.escalate,
+                escalate_expert: false,
                 sensitive: false,
                 sensitive_reason: None,
                 latency_ms,
@@ -448,6 +476,7 @@ pub fn parse_llm_reply_json(
         engine,
         skill_used,
         escalate: false,
+        escalate_expert: false,
         sensitive: false,
         sensitive_reason: None,
         latency_ms,

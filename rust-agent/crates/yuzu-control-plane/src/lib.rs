@@ -815,15 +815,26 @@ async fn api_sandbox_chat(
         &cfg.default_ai_tag,
     );
 
+    let is_expert_skill = skill.name == "wechat-expert-advisor";
+    let effective_tier = if is_expert_skill && matches!(tier, RouteTier::Low | RouteTier::Medium) {
+        RouteTier::High
+    } else {
+        tier
+    };
     let req = ModelRequest {
         system_prompt: compiled.system_prompt,
         user_prompt: compiled.user_prompt,
-        tier,
+        tier: effective_tier,
         timeout_secs: snap.profile.smart_timeout,
         temperature: snap.profile.temperature,
-        max_tokens: snap.profile.max_tokens,
+        max_tokens: if is_expert_skill {
+            snap.profile.max_tokens.max(1200)
+        } else {
+            snap.profile.max_tokens
+        },
         image_paths: Vec::new(),
         history_image_paths: history_images.clone(),
+        enable_tools: is_expert_skill,
     };
 
     let resp = match st.model_manager.invoke(req).await {
@@ -897,6 +908,7 @@ async fn api_sandbox_chat(
             max_tokens: snap.profile.max_tokens,
             image_paths: Vec::new(),
             history_image_paths: esc_history_images,
+            enable_tools: is_expert_skill,
         };
         if let Ok(esc_resp) = st.model_manager.invoke(esc_req).await {
             if let Ok(esc_plan) = parse_llm_reply_json(

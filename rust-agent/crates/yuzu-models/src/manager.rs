@@ -208,8 +208,9 @@ impl ModelRuntimeManager {
             req.image_paths.clear();
             req.history_image_paths.clear();
         }
-        let has_vision = !req.image_paths.is_empty() || !req.history_image_paths.is_empty();
-        req.timeout_secs = compute_request_timeout(&snap.profile, req.tier, has_vision);
+        let has_vision_or_tools =
+            !req.image_paths.is_empty() || !req.history_image_paths.is_empty() || req.enable_tools;
+        req.timeout_secs = compute_request_timeout(&snap.profile, req.tier, has_vision_or_tools);
 
         adapter.generate(&snap.profile, &req).await
     }

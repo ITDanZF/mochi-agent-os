@@ -520,6 +520,7 @@ impl ModelAdapter for AgyHeadlessAdapter {
             max_tokens: 32,
             image_paths: Vec::new(),
             history_image_paths: Vec::new(),
+            enable_tools: false,
         };
         match self.generate(profile, &ping_req).await {
             Ok(resp) => ModelHealth {
@@ -613,7 +614,7 @@ impl ModelAdapter for AgyHeadlessAdapter {
             "--print-timeout".into(),
             print_timeout,
         ];
-        if !add_dirs.is_empty() {
+        if !add_dirs.is_empty() || req.enable_tools {
             args.push("--mode".into());
             args.push("auto".into());
             for dir in add_dirs {

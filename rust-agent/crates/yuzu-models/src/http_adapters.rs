@@ -127,6 +127,7 @@ impl ModelAdapter for DeepSeekAdapter {
             max_tokens: 32,
             image_paths: Vec::new(),
             history_image_paths: Vec::new(),
+            enable_tools: false,
         };
         match self.generate(profile, &ping).await {
             Ok(resp) => ModelHealth {
@@ -272,6 +273,7 @@ impl ModelAdapter for GeminiApiAdapter {
             max_tokens: 32,
             image_paths: Vec::new(),
             history_image_paths: Vec::new(),
+            enable_tools: false,
         };
         match self.generate(profile, &ping).await {
             Ok(resp) => ModelHealth {
@@ -417,6 +419,7 @@ impl ModelAdapter for OpenAiCompatAdapter {
             max_tokens: 32,
             image_paths: Vec::new(),
             history_image_paths: Vec::new(),
+            enable_tools: false,
         };
         match self.generate(profile, &ping).await {
             Ok(resp) => ModelHealth {
@@ -568,6 +571,7 @@ impl ModelAdapter for AnthropicAdapter {
             max_tokens: 32,
             image_paths: Vec::new(),
             history_image_paths: Vec::new(),
+            enable_tools: false,
         };
         match self.generate(profile, &ping).await {
             Ok(resp) => ModelHealth {
