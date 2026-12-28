@@ -126,6 +126,7 @@ impl ModelAdapter for DeepSeekAdapter {
             temperature: 0.1,
             max_tokens: 32,
             image_paths: Vec::new(),
+            history_image_paths: Vec::new(),
         };
         match self.generate(profile, &ping).await {
             Ok(resp) => ModelHealth {
@@ -270,6 +271,7 @@ impl ModelAdapter for GeminiApiAdapter {
             temperature: 0.1,
             max_tokens: 32,
             image_paths: Vec::new(),
+            history_image_paths: Vec::new(),
         };
         match self.generate(profile, &ping).await {
             Ok(resp) => ModelHealth {
@@ -414,6 +416,7 @@ impl ModelAdapter for OpenAiCompatAdapter {
             temperature: 0.1,
             max_tokens: 32,
             image_paths: Vec::new(),
+            history_image_paths: Vec::new(),
         };
         match self.generate(profile, &ping).await {
             Ok(resp) => ModelHealth {
@@ -564,6 +567,7 @@ impl ModelAdapter for AnthropicAdapter {
             temperature: 0.1,
             max_tokens: 32,
             image_paths: Vec::new(),
+            history_image_paths: Vec::new(),
         };
         match self.generate(profile, &ping).await {
             Ok(resp) => ModelHealth {

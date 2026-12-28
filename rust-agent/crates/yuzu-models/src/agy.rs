@@ -519,6 +519,7 @@ impl ModelAdapter for AgyHeadlessAdapter {
             temperature: 0.1,
             max_tokens: 32,
             image_paths: Vec::new(),
+            history_image_paths: Vec::new(),
         };
         match self.generate(profile, &ping_req).await {
             Ok(resp) => ModelHealth {
@@ -566,9 +567,26 @@ impl ModelAdapter for AgyHeadlessAdapter {
             .iter()
             .filter(|p| Path::new(p.as_str()).exists())
             .collect();
+        let existing_history_images: Vec<&String> = req
+            .history_image_paths
+            .iter()
+            .filter(|p| Path::new(p.as_str()).exists() && !existing_images.contains(&p))
+            .collect();
         if !existing_images.is_empty() {
-            combined_prompt.push_str("\n\n[多模态看图与防“看图说话”指令]\n对方发来了以下本地图片/表情包，请先调用读取文件工具真实查看图片（严禁凭空编造），但回复时**严禁像机器人一样播报或解释表情包画面细节**（绝对不要说“这OK手势还带颗小黄星”“你发了只穿盔甲的小猫”这类看图说话腔！），严格按三类自然处理：\n1) 礼貌收尾/确认型表情包（如「好的」「OK」「收到」「👍」「嗯嗯」「谢谢」）：如果上一轮对话已经自然结束、对方只是礼貌确认，直接返回 `{\"bubbles\":[],\"skip\":true,\"skip_reason\":\"对方发来收尾确认表情，自然结束当前回合\"}` 静默收尾，不要硬抢最后一句；\n2) 情绪/搞笑/斗图表情包：只顺着背后的情绪或意图自然接一句（绝不复述图里画了什么细节）；\n3) 实拍图/报错截图/信息图：直接针对图中的有效信息给出回应或建议，同样不念“我看到图片里…”。\n最终只输出要求的 JSON 对象，且 bubbles 气泡正文中严禁出现文件路径或 Markdown 链接：\n");
+            combined_prompt.push_str("\n\n[多模态看图与防“看图说话”指令]\n对方本轮发来了以下本地图片/表情包，请先调用读取文件工具真实查看图片（严禁凭空编造），但回复时**严禁像机器人一样播报或解释表情包画面细节**，严格按三类自然处理：\n1) 礼貌收尾/确认型表情包（如「好的」「OK」「收到」「👍」「嗯嗯」「谢谢」）：如果上一轮对话已经自然结束、对方只是礼貌确认，直接返回 `{\"bubbles\":[],\"skip\":true,\"skip_reason\":\"对方发来收尾确认表情，自然结束当前回合\"}` 静默收尾；\n2) 情绪/搞笑/斗图表情包：只顺着背后的情绪或意图自然接一句；\n3) 实拍图/报错截图/通知截图/信息图：结合上方可能发过的关联消息与图片综合理解完整含义，直接给出清晰结论或建议，同样不念“我看到图片里…”。\n最终只输出要求的 JSON 对象，且 bubbles 气泡正文中严禁出现文件路径或 Markdown 链接：\n");
             for img_p in &existing_images {
+                combined_prompt.push_str(&format!("- {img_p}\n"));
+                if let Some(parent) = Path::new(img_p.as_str()).parent() {
+                    let s = parent.display().to_string();
+                    if !add_dirs.contains(&s) {
+                        add_dirs.push(s);
+                    }
+                }
+            }
+        }
+        if !existing_history_images.is_empty() {
+            combined_prompt.push_str("\n\n[历史关联图片（按需自主回看）]\n上方近期上下文中出现过以下历史图片路径，已开放只读访问权限。请结合时间线自主判断：若当前消息是在补充、追问或延续前面涉及图片的话题（或前一条带图消息未能成功回复），请按需调用读图工具回看对应的一张或多张历史图片并整合理解；若当前已切换至无关新话题，则无需读图，直接回复即可（bubbles 中严禁泄露文件路径）：\n");
+            for img_p in &existing_history_images {
                 combined_prompt.push_str(&format!("- {img_p}\n"));
                 if let Some(parent) = Path::new(img_p.as_str()).parent() {
                     let s = parent.display().to_string();

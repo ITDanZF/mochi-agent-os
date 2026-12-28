@@ -206,8 +206,9 @@ impl ModelRuntimeManager {
 
         if !snap.capabilities.supports_vision {
             req.image_paths.clear();
+            req.history_image_paths.clear();
         }
-        let has_vision = !req.image_paths.is_empty();
+        let has_vision = !req.image_paths.is_empty() || !req.history_image_paths.is_empty();
         req.timeout_secs = compute_request_timeout(&snap.profile, req.tier, has_vision);
 
         adapter.generate(&snap.profile, &req).await

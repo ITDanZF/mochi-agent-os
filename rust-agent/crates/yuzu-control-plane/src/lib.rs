@@ -794,9 +794,9 @@ async fn api_sandbox_chat(
         st.skills.render_frontmatter_catalog(),
         cfg.persona_extra_prompt.clone(),
     );
-    let recent = st
+    let (recent, history_images) = st
         .memory
-        .recent_turns(&payload.channel_id, &payload.target_name, tier.history_window())
+        .recent_turns_with_media(&payload.channel_id, &payload.target_name, tier.history_window())
         .unwrap_or_default();
     let compiled = st.compiler.compile(
         zone,
@@ -823,6 +823,7 @@ async fn api_sandbox_chat(
         temperature: snap.profile.temperature,
         max_tokens: snap.profile.max_tokens,
         image_paths: Vec::new(),
+        history_image_paths: history_images.clone(),
     };
 
     let resp = match st.model_manager.invoke(req).await {
@@ -867,9 +868,9 @@ async fn api_sandbox_chat(
         && target_policy != "economy"
     {
         let esc_tier = RouteTier::High;
-        let esc_recent = st
+        let (esc_recent, esc_history_images) = st
             .memory
-            .recent_turns(&payload.channel_id, &payload.target_name, esc_tier.history_window())
+            .recent_turns_with_media(&payload.channel_id, &payload.target_name, esc_tier.history_window())
             .unwrap_or_default();
         let esc_compiled = st.compiler.compile(
             zone,
@@ -895,6 +896,7 @@ async fn api_sandbox_chat(
             temperature: snap.profile.temperature,
             max_tokens: snap.profile.max_tokens,
             image_paths: Vec::new(),
+            history_image_paths: esc_history_images,
         };
         if let Ok(esc_resp) = st.model_manager.invoke(esc_req).await {
             if let Ok(esc_plan) = parse_llm_reply_json(

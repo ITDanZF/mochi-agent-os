@@ -423,6 +423,11 @@ impl DriverRuntimeInner {
                     });
                 } else if media.side == "left" {
                     let (mx, my, mw, mh) = media.rect;
+                    // Pure geometric guard: a media bubble clipped at the top edge (`my <= 4`) is an
+                    // older image partially scrolled off-screen; never emit it as a brand-new message.
+                    if my <= 4 && mh < 220 {
+                        continue;
+                    }
                     let crop = msg_img.crop_imm(mx, my, mw, mh);
                     let fname = format!("wx_media_{:016x}.png", media.dhash);
                     let fpath = self.inbound_media_dir.join(&fname);

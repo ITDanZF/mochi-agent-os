@@ -131,6 +131,7 @@ impl BrainMemoryStore {
         // Idempotent schema migration for pre-existing v0.4 state.db files
         Self::ensure_column(&conn, "seen_hashes", "channel_id", "TEXT NOT NULL DEFAULT 'wechat'")?;
         Self::ensure_column(&conn, "messages", "channel_id", "TEXT NOT NULL DEFAULT 'wechat'")?;
+        Self::ensure_column(&conn, "messages", "media_paths_json", "TEXT NOT NULL DEFAULT '[]'")?;
         Self::ensure_column(&conn, "events", "channel_id", "TEXT NOT NULL DEFAULT 'wechat'")?;
         Self::ensure_column(&conn, "events", "trace_id", "TEXT NOT NULL DEFAULT ''")?;
         Self::ensure_column(&conn, "events", "meta_json", "TEXT NOT NULL DEFAULT '{}'")?;
@@ -292,30 +293,88 @@ impl BrainMemoryStore {
         sender: &str,
         content: &str,
     ) -> Result<()> {
+        self.record_message_with_media(channel_id, target, direction, sender, content, &[])
+    }
+
+    pub fn record_message_with_media(
+        &self,
+        channel_id: &str,
+        target: &str,
+        direction: &str,
+        sender: &str,
+        content: &str,
+        media_paths: &[String],
+    ) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let media_json = serde_json::to_string(media_paths).unwrap_or_else(|_| "[]".into());
         conn.execute(
-            "INSERT INTO messages (channel_id, target, direction, sender, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![channel_id, target, direction, sender, content, now],
+            "INSERT INTO messages (channel_id, target, direction, sender, content, created_at, media_paths_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![channel_id, target, direction, sender, content, now, media_json],
         )?;
         Ok(())
     }
 
     pub fn recent_turns(&self, channel_id: &str, target: &str, limit: usize) -> Result<Vec<String>> {
+        self.recent_turns_with_media(channel_id, target, limit)
+            .map(|(lines, _)| lines)
+    }
+
+    /// Returns `(timestamped_lines, existing_history_media_paths)` in chronological order.
+    pub fn recent_turns_with_media(
+        &self,
+        channel_id: &str,
+        target: &str,
+        limit: usize,
+    ) -> Result<(Vec<String>, Vec<String>)> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let today = Local::now().format("%Y-%m-%d").to_string();
         let mut stmt = conn.prepare(
-            "SELECT direction, sender, content FROM messages WHERE channel_id = ?1 AND target = ?2 ORDER BY id DESC LIMIT ?3",
+            "SELECT direction, sender, content, created_at, media_paths_json FROM messages WHERE channel_id = ?1 AND target = ?2 ORDER BY id DESC LIMIT ?3",
         )?;
-        let rows = stmt
+        let raw_rows: Vec<(String, String, String, String, String)> = stmt
             .query_map(params![channel_id, target, limit as i64], |row| {
-                let dir: String = row.get(0)?;
-                let sender: String = row.get(1)?;
-                let content: String = row.get(2)?;
-                Ok(format!("[{dir}:{sender}] {content}"))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4).unwrap_or_else(|_| "[]".into()),
+                ))
             })?
             .filter_map(|r| r.ok())
-            .collect::<Vec<_>>();
-        Ok(rows.into_iter().rev().collect())
+            .collect();
+
+        let mut lines = Vec::with_capacity(raw_rows.len());
+        let mut media_paths: Vec<String> = Vec::new();
+        for (dir, sender, content, created_at, media_json) in raw_rows.into_iter().rev() {
+            let ts_short = if let Some(rest) = created_at.strip_prefix(&today) {
+                rest.trim().to_string()
+            } else if created_at.len() >= 19 {
+                created_at[5..19].to_string()
+            } else {
+                created_at.clone()
+            };
+            let parsed_media: Vec<String> = serde_json::from_str(&media_json).unwrap_or_default();
+            let valid_media: Vec<String> = parsed_media
+                .into_iter()
+                .filter(|p| Path::new(p).exists())
+                .collect();
+            for p in &valid_media {
+                if !media_paths.contains(p) {
+                    media_paths.push(p.clone());
+                }
+            }
+            if valid_media.is_empty() {
+                lines.push(format!("[{ts_short} {dir}:{sender}] {content}"));
+            } else {
+                lines.push(format!(
+                    "[{ts_short} {dir}:{sender}] {content} [附带图片: {}]",
+                    valid_media.join(", ")
+                ));
+            }
+        }
+        Ok((lines, media_paths))
     }
 
     /// Returns the latest recorded message per distinct thread (OwnerZone 3rd-person awareness ONLY).

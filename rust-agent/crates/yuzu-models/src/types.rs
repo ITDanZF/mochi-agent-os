@@ -38,6 +38,8 @@ pub struct ModelRequest {
     pub temperature: f64,
     pub max_tokens: u32,
     pub image_paths: Vec<String>,
+    /// Existing local image paths referenced in the conversation's recent history window.
+    pub history_image_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
