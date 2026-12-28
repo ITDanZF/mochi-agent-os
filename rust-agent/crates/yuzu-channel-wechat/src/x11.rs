@@ -684,6 +684,168 @@ pub async fn read_clipboard_text() -> Result<String> {
     Ok(String::new())
 }
 
+#[cfg(target_os = "linux")]
+async fn run_pulse_shell(cmd_str: &str, timeout_secs: u64) -> Result<std::process::Output> {
+    use tokio::process::Command;
+    let use_abc = Path::new("/config/.XDG/pulse/native").exists();
+    let mut cmd = if use_abc {
+        let mut c = Command::new("su");
+        c.args([
+            "-s",
+            "/bin/sh",
+            "abc",
+            "-c",
+            &format!("export XDG_RUNTIME_DIR=/config/.XDG; {cmd_str}"),
+        ]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd_str]);
+        c
+    };
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("PulseAudio 命令执行超时（>{timeout_secs}s）"))??;
+    Ok(out)
+}
+
+/// Verifies the container's PulseAudio virtual microphone (`yuzu_voice_sink` ->
+/// `alsa_input.pci-0000_00_1f.3.analog-stereo`) is active and selected as default source.
+#[cfg(target_os = "linux")]
+pub async fn ensure_virtual_mic_ready() -> Result<()> {
+    let setup = concat!(
+        "if ! pactl list short sinks | grep -q yuzu_voice_sink; then ",
+        "pactl load-module module-null-sink sink_name=yuzu_voice_sink sink_properties=device.description=Yuzu_Voice_Sink >/dev/null; ",
+        "fi; ",
+        "if ! pactl list short sources | grep -q alsa_input.pci-0000_00_1f.3.analog-stereo; then ",
+        "pactl load-module module-virtual-source source_name=alsa_input.pci-0000_00_1f.3.analog-stereo ",
+        "master=yuzu_voice_sink.monitor ",
+        "'source_properties=\"device.description=Built-in_Audio_Analog_Stereo device.class=sound device.form_factor=microphone device.bus=pci device.bus_path=pci-0000:00:1f.3 device.api=alsa\"' >/dev/null; ",
+        "fi; ",
+        "pactl set-default-source alsa_input.pci-0000_00_1f.3.analog-stereo >/dev/null"
+    );
+    let out = run_pulse_shell(setup, 6).await?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("PulseAudio 虚拟麦克风初始化失败：{err}");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn ensure_virtual_mic_ready() -> Result<()> {
+    bail!("virtual mic is only available inside the Linux sandbox container")
+}
+
+/// Records and sends a genuine native WeChat 4.1 voice message bubble by:
+/// 1) Clicking bottom-right `((•))` button to start WeChat's official 16kHz recorder;
+/// 2) Streaming the synthesized WAV into `yuzu_voice_sink` via `paplay`;
+/// 3) Clicking green `↑` to send (or `✕` to discard cleanly on any playback failure).
+#[cfg(target_os = "linux")]
+pub async fn record_and_send_voice_wav(
+    win: u32,
+    rect: WindowRect,
+    wav_path: &Path,
+    duration_secs: f32,
+) -> Result<()> {
+    use tokio::process::Command;
+
+    if !wav_path.exists() {
+        bail!("待发送语音 WAV 文件不存在：{}", wav_path.display());
+    }
+    ensure_virtual_mic_ready().await?;
+
+    let start_x = rect.x + (rect.width as i32 - 93).max(40);
+    let start_y = rect.y + (rect.height as i32 - 32).max(40);
+    let cancel_x = rect.x + (rect.width as i32 - 243).max(40);
+    let send_x = rect.x + (rect.width as i32 - 38).max(40);
+
+    // 1. Activate WeChat window & click `((•))` to begin recording
+    let _ = Command::new("xdotool")
+        .args([
+            "windowactivate",
+            "--sync",
+            &win.to_string(),
+            "mousemove",
+            "--sync",
+            &start_x.to_string(),
+            &start_y.to_string(),
+            "click",
+            "1",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+
+    // 2. Stream WAV into virtual mic sink with bounded timeout
+    let quoted_path = wav_path.display().to_string().replace('\'', "'\\''");
+    let play_timeout = ((duration_secs.max(1.0).ceil() as u64) + 8).clamp(6, 35);
+    let play_res = run_pulse_shell(
+        &format!("paplay --device=yuzu_voice_sink '{quoted_path}'"),
+        play_timeout,
+    )
+    .await;
+
+    let ok = match &play_res {
+        Ok(out) => out.status.success(),
+        Err(_) => false,
+    };
+
+    if !ok {
+        // Always discard broken/empty recording cleanly via `✕`
+        let _ = Command::new("xdotool")
+            .args([
+                "mousemove",
+                "--sync",
+                &cancel_x.to_string(),
+                &start_y.to_string(),
+                "click",
+                "1",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let detail = match play_res {
+            Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+            Err(e) => e.to_string(),
+        };
+        bail!("虚拟麦克风播音失败（已自动取消录音）：{detail}");
+    }
+
+    // 3. Brief settle & click green `↑` send button
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let _ = Command::new("xdotool")
+        .args([
+            "mousemove",
+            "--sync",
+            &send_x.to_string(),
+            &start_y.to_string(),
+            "click",
+            "1",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn record_and_send_voice_wav(
+    _win: u32,
+    _rect: WindowRect,
+    _wav_path: &Path,
+    _duration_secs: f32,
+) -> Result<()> {
+    bail!("x11 voice recording is only available inside the Linux sandbox container")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

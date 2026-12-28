@@ -23,6 +23,8 @@ pub enum UiJob<S, R> {
         target: String,
         bubbles: Vec<String>,
         attachments: Vec<PathBuf>,
+        voice_wav_path: Option<PathBuf>,
+        voice_duration_secs: Option<f32>,
         reply: oneshot::Sender<Result<R>>,
     },
 }
@@ -102,6 +104,8 @@ where
         target: String,
         bubbles: Vec<String>,
         attachments: Vec<PathBuf>,
+        voice_wav_path: Option<PathBuf>,
+        voice_duration_secs: Option<f32>,
     ) -> Result<R> {
         let (tx, rx) = oneshot::channel();
         self.high_tx
@@ -109,6 +113,8 @@ where
                 target,
                 bubbles,
                 attachments,
+                voice_wav_path,
+                voice_duration_secs,
                 reply: tx,
             })
             .await

@@ -310,12 +310,48 @@ pub struct MonitorTarget {
     pub introduced: bool,
     #[serde(default)]
     pub auto_expert_on_serious: Option<bool>,
+    #[serde(default)]
+    pub allow_voice_reply: Option<bool>,
 }
 
 impl MonitorTarget {
     pub fn allows_auto_expert(&self) -> bool {
         self.auto_expert_on_serious
             .unwrap_or_else(|| self.chat_type != "group")
+    }
+
+    pub fn allows_voice_reply(&self) -> bool {
+        self.allow_voice_reply
+            .unwrap_or_else(|| self.chat_type != "group")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_voice_provider")]
+    pub provider: String,
+    #[serde(default = "default_edge_voice")]
+    pub default_voice: String,
+    #[serde(default = "default_voice_max_chars")]
+    pub max_voice_chars: usize,
+    #[serde(default = "default_voice_summary_chars")]
+    pub long_summary_chars: usize,
+    #[serde(default = "default_voice_timeout")]
+    pub timeout_secs: u64,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            provider: default_voice_provider(),
+            default_voice: default_edge_voice(),
+            max_voice_chars: default_voice_max_chars(),
+            long_summary_chars: default_voice_summary_chars(),
+            timeout_secs: default_voice_timeout(),
+        }
     }
 }
 
@@ -357,6 +393,8 @@ pub struct AgentConfig {
     pub ui_geometry: UiGeometryConfig,
     #[serde(default)]
     pub llm: LlmConfig,
+    #[serde(default)]
+    pub voice: VoiceConfig,
     #[serde(default = "default_targets")]
     pub targets: Vec<MonitorTarget>,
 }
@@ -382,6 +420,7 @@ impl Default for AgentConfig {
             heartbeat_interval_minutes: default_heartbeat_minutes(),
             ui_geometry: UiGeometryConfig::default(),
             llm: LlmConfig::default(),
+            voice: VoiceConfig::default(),
             targets: default_targets(),
         }
     }
@@ -476,6 +515,11 @@ fn default_poll_interval() -> f64 { 3.0 }
 fn default_retry_seconds() -> f64 { 4.0 }
 fn default_idle_seconds() -> f64 { 1.5 }
 fn default_max_idle() -> f64 { 12.0 }
+fn default_voice_provider() -> String { "edge_tts".into() }
+fn default_edge_voice() -> String { "zh-CN-XiaoyiNeural".into() }
+fn default_voice_max_chars() -> usize { 80 }
+fn default_voice_summary_chars() -> usize { 60 }
+fn default_voice_timeout() -> u64 { 10 }
 fn default_global_mode() -> String { "draft".into() }
 fn default_heartbeat_minutes() -> u64 { 15 }
 fn default_owner_channels() -> Vec<String> { vec!["文件传输助手".into()] }
@@ -516,6 +560,7 @@ fn default_targets() -> Vec<MonitorTarget> {
             enable_scroll_catchup: true,
             introduced: false,
             auto_expert_on_serious: None,
+            allow_voice_reply: None,
         },
         MonitorTarget {
             name: "示例群聊".into(),
@@ -537,6 +582,7 @@ fn default_targets() -> Vec<MonitorTarget> {
             enable_scroll_catchup: true,
             introduced: false,
             auto_expert_on_serious: None,
+            allow_voice_reply: None,
         },
     ]
 }

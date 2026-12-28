@@ -24,7 +24,10 @@ use yuzu_core::{
     RouteTier, TrustContext, TrustZoneKind, UntrustedData, UntrustedZone,
 };
 use yuzu_memory::BrainMemoryStore;
-use yuzu_models::{ModelRequest, ModelRuntimeManager};
+use yuzu_models::{
+    sanitize_text_for_speech, EdgeFreeTtsProvider, ModelRequest, ModelRuntimeManager, TtsProvider,
+    TtsRequest,
+};
 use yuzu_sandbox::SandboxExecutor;
 use yuzu_skills::SkillRegistry;
 
@@ -40,6 +43,7 @@ struct LaneEvent {
     attachment_paths: Vec<String>,
     senders: Vec<String>,
     explicit_mention: bool,
+    inbound_has_voice: bool,
 }
 
 fn mark_all_seen(memory: &BrainMemoryStore, ev: &LaneEvent) {
@@ -535,6 +539,7 @@ impl LaneDispatcher {
                                         }
                                     }
                                     merged.explicit_mention |= extra.explicit_mention;
+                                    merged.inbound_has_voice |= extra.inbound_has_voice;
                                 }
 
                                 if let Some(driver) = drivers.get(&merged.channel_id) {
@@ -832,6 +837,8 @@ async fn handle_owner_zone_turn(
                 mentions: Vec::new(),
                 attachments: Vec::new(),
                 ai_tag: None,
+                voice_wav_path: None,
+                voice_duration_secs: None,
             };
             match driver.execute(intent).await {
                 Ok(_) => {
@@ -858,10 +865,71 @@ async fn handle_owner_zone_turn(
              • /add_group <群名> — 添加群聊白名单（仅 @我 回复）\n\
              • /del <名称> — 从白名单移除\n\
              • /myname <微信昵称> — 设置你的微信昵称用于群聊 @我 匹配\n\
+             • /voice [粤语|东北话|陕西话|台湾腔] <内容> — 免费 Edge-TTS 发送微信原生语音条\n\
              • 直接发「Mochi ...」或「/mochi ...」即可实时调用模型按难度生成回复\n\
              [{tag}]"
         );
         send_owner_reply(help).await;
+        return;
+    }
+
+    if let Some(voice_raw) = trimmed.strip_prefix("/voice ") {
+        let mut rest = voice_raw.trim();
+        let mut dialect: Option<String> = None;
+        for d in ["粤语", "广东话", "东北话", "陕西话", "台湾腔", "普通话"] {
+            if let Some(after) = rest.strip_prefix(d) {
+                dialect = Some(d.to_string());
+                rest = after.trim();
+                break;
+            }
+        }
+        if dialect.is_none() {
+            dialect = detect_requested_dialect(rest);
+        }
+        if rest.is_empty() {
+            send_owner_reply(format!("用法：/voice [粤语|东北话|陕西话|台湾腔] <要说的内容> [{tag}]")).await;
+            return;
+        }
+        let tts = EdgeFreeTtsProvider::new(&cfg.voice.default_voice);
+        let req = TtsRequest {
+            text: rest.to_string(),
+            dialect: dialect.clone(),
+            voice_override: None,
+            max_chars: cfg.voice.max_voice_chars,
+            timeout_secs: cfg.voice.timeout_secs,
+        };
+        match tts.synthesize(&req).await {
+            Ok(out) => {
+                let intent = ActionIntent::SendReply {
+                    thread_id: ev.target.name.clone(),
+                    thread_title: ev.target.name.clone(),
+                    segments: Vec::new(),
+                    mentions: Vec::new(),
+                    attachments: Vec::new(),
+                    ai_tag: None,
+                    voice_wav_path: Some(out.wav_path),
+                    voice_duration_secs: Some(out.duration_secs),
+                };
+                match driver.execute(intent).await {
+                    Ok(_) => {
+                        let _ = state.memory.record_message(
+                            &ev.channel_id,
+                            &ev.target.name,
+                            "out",
+                            "Mochi",
+                            &format!("[语音回复 · {} {:.1}s] {}", out.voice_id, out.duration_secs, out.spoken_text),
+                        );
+                        mark_all_seen(&state.memory, &ev);
+                    }
+                    Err(e) => {
+                        send_owner_reply(format!("语音发送失败：{e} [{tag}]")).await;
+                    }
+                }
+            }
+            Err(e) => {
+                send_owner_reply(format!("Edge-TTS 合成失败：{e} [{tag}]")).await;
+            }
+        }
         return;
     }
 
@@ -963,6 +1031,7 @@ async fn handle_owner_zone_turn(
                     enable_scroll_catchup: true,
                     introduced: false,
                     auto_expert_on_serious: None,
+                    allow_voice_reply: None,
                 };
                 if let Some(ex) = c.targets.iter_mut().find(|t| t.name == name) {
                     *ex = item;
@@ -1003,6 +1072,7 @@ async fn handle_owner_zone_turn(
                     enable_scroll_catchup: true,
                     introduced: false,
                     auto_expert_on_serious: None,
+                    allow_voice_reply: None,
                 };
                 if let Some(ex) = c.targets.iter_mut().find(|t| t.name == name) {
                     *ex = item;
@@ -1223,6 +1293,8 @@ async fn run_live_skill_reply(
                     mentions: Vec::new(),
                     attachments: Vec::new(),
                     ai_tag: None,
+                    voice_wav_path: None,
+                    voice_duration_secs: None,
                 })
                 .await;
             anti_loop.lock().expect("anti_loop lock").record_outbound(&cd_key, &msg, false);
@@ -1272,6 +1344,8 @@ async fn run_live_skill_reply(
                         mentions: Vec::new(),
                         attachments: Vec::new(),
                         ai_tag: None,
+                        voice_wav_path: None,
+                        voice_duration_secs: None,
                     })
                     .await;
                 anti_loop.lock().expect("anti_loop lock").record_outbound(&cd_key, &msg, false);
@@ -1501,6 +1575,8 @@ async fn run_live_skill_reply(
                         mentions: Vec::new(),
                         attachments: Vec::new(),
                         ai_tag: None,
+                        voice_wav_path: None,
+                        voice_duration_secs: None,
                     })
                     .await;
             }
@@ -1887,6 +1963,7 @@ async fn run_live_skill_reply(
                         enable_scroll_catchup: true,
                         introduced: false,
                         auto_expert_on_serious: None,
+                        allow_voice_reply: None,
                     });
                 }
             });
@@ -1967,6 +2044,7 @@ async fn run_live_skill_reply(
                             enable_scroll_catchup: true,
                             introduced: true,
                             auto_expert_on_serious: None,
+                            allow_voice_reply: None,
                         });
                     }
                 });
@@ -2041,6 +2119,8 @@ async fn run_live_skill_reply(
                 mentions: act.mentions.clone(),
                 attachments: cross_atts.clone(),
                 ai_tag: Some(ai_tag.clone()),
+                voice_wav_path: None,
+                voice_duration_secs: None,
             };
             match driver.execute(cross_intent).await {
                 Ok(receipt) => {
@@ -2129,6 +2209,7 @@ async fn run_live_skill_reply(
                         enable_scroll_catchup: true,
                         introduced: false,
                         auto_expert_on_serious: None,
+                        allow_voice_reply: None,
                     });
                 }
             }) {
@@ -2234,13 +2315,102 @@ async fn run_live_skill_reply(
     );
 
     if allow_send {
+        let mut final_segments = owner_bubbles.clone();
+        let mut voice_wav_path: Option<PathBuf> = None;
+        let mut voice_duration_secs: Option<f32> = None;
+
+        if let Some((trigger_reason, dialect)) = evaluate_voice_trigger(
+            cfg.voice.enabled,
+            ev.target.allows_voice_reply(),
+            driver.capabilities().supports_voice_send,
+            plan.sensitive,
+            ev.inbound_has_voice,
+            &ev.text,
+        ) {
+            let (speech_text, follow_up_bubbles) = prepare_voice_and_text_delivery(
+                &owner_bubbles,
+                is_expert_run,
+                cfg.voice.max_voice_chars,
+                cfg.voice.long_summary_chars,
+            );
+            state.memory.add_trace_event(
+                &ev.channel_id,
+                tid,
+                "info",
+                "voice_trigger",
+                &ev.target.name,
+                &format!(
+                    "命中语音回复触发（原因={}，方言={}，朗读字数={}，补发文字气泡={}）",
+                    trigger_reason,
+                    dialect.as_deref().unwrap_or("普通话"),
+                    speech_text.chars().count(),
+                    follow_up_bubbles.len()
+                ),
+                &serde_json::json!({
+                    "trigger_reason": trigger_reason,
+                    "dialect": dialect,
+                    "spoken_preview": speech_text,
+                    "follow_up_text_count": follow_up_bubbles.len(),
+                })
+                .to_string(),
+            );
+
+            let tts = EdgeFreeTtsProvider::new(&cfg.voice.default_voice);
+            let req = TtsRequest {
+                text: speech_text,
+                dialect: dialect.clone(),
+                voice_override: None,
+                max_chars: cfg.voice.max_voice_chars,
+                timeout_secs: cfg.voice.timeout_secs,
+            };
+            match tts.synthesize(&req).await {
+                Ok(tts_out) => {
+                    state.memory.add_trace_event(
+                        &ev.channel_id,
+                        tid,
+                        "info",
+                        "tts_synth",
+                        &ev.target.name,
+                        &format!(
+                            "Edge-TTS 合成成功（音色={}，时长={:.1}s）：{}",
+                            tts_out.voice_id, tts_out.duration_secs, tts_out.spoken_text
+                        ),
+                        &serde_json::json!({
+                            "provider": tts_out.provider_id,
+                            "voice_id": tts_out.voice_id,
+                            "duration_secs": tts_out.duration_secs,
+                            "spoken_text": tts_out.spoken_text,
+                        })
+                        .to_string(),
+                    );
+                    voice_wav_path = Some(tts_out.wav_path);
+                    voice_duration_secs = Some(tts_out.duration_secs);
+                    final_segments = follow_up_bubbles;
+                }
+                Err(e) => {
+                    warn!(target = %ev.target.name, error = %e, "Edge-TTS failed; explicitly falling back to text bubbles as approved");
+                    state.memory.add_trace_event(
+                        &ev.channel_id,
+                        tid,
+                        "warn",
+                        "tts_synth",
+                        &ev.target.name,
+                        &format!("Edge-TTS 合成失败，已按约定显式降级为文字回复：{e}"),
+                        &serde_json::json!({"error": e.to_string(), "fallback": "text"}).to_string(),
+                    );
+                }
+            }
+        }
+
         let intent = ActionIntent::SendReply {
             thread_id: ev.target.name.clone(),
             thread_title: ev.target.name.clone(),
-            segments: owner_bubbles.clone(),
+            segments: final_segments.clone(),
             mentions: plan.mentions,
             attachments: attachments.clone(),
             ai_tag: Some(ai_tag),
+            voice_wav_path,
+            voice_duration_secs,
         };
         match driver.execute(intent).await {
             Ok(receipt) => {
@@ -2549,6 +2719,7 @@ async fn route_canonical_event(
         "dispatching canonical event to session lane"
     );
 
+    let inbound_has_voice = ev.has_voice_input();
     dispatcher
         .dispatch(LaneEvent {
             trace_id: short_trace,
@@ -2565,6 +2736,7 @@ async fn route_canonical_event(
                 vec![ev.sender_name]
             },
             explicit_mention,
+            inbound_has_voice,
         })
         .await;
 }
@@ -2732,6 +2904,90 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Detects explicit user requests asking the Agent to reply with a voice message,
+/// strictly avoiding false positives on unrelated phrases like "Python语言" or "自然语言".
+fn detect_explicit_voice_request(text: &str) -> bool {
+    let low = text.trim().to_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    const PATTERNS: &[&str] = &[
+        "发语音", "发条语音", "发个语音", "发段语音", "用语音", "语音回复", "语音回我",
+        "语音说", "语音讲", "语音聊", "说给我听", "念给我听", "读给我听", "讲给我听",
+        "发段话给我听", "开口说", "send voice", "voice reply",
+    ];
+    PATTERNS.iter().any(|p| low.contains(p))
+}
+
+/// Detects Chinese dialect cues from explicit requests or unmistakable lexical footprints.
+fn detect_requested_dialect(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if ["粤语", "广东话", "白话", "香港话", "唔该", "食咗", "喺边度", "咩事", "搞掂", "冇"]
+        .iter()
+        .any(|k| t.contains(k))
+    {
+        return Some("粤语".into());
+    }
+    if ["东北话", "东北味", "嘎哈", "干哈", "贼拉", "埋汰", "咋整"]
+        .iter()
+        .any(|k| t.contains(k))
+    {
+        return Some("东北话".into());
+    }
+    if ["陕西话", "西安话", "关中话", "额滴神", "嘹咋咧"]
+        .iter()
+        .any(|k| t.contains(k))
+    {
+        return Some("陕西话".into());
+    }
+    if ["台湾腔", "台湾话", "台语", "机车", "拍谢"]
+        .iter()
+        .any(|k| t.contains(k))
+    {
+        return Some("台湾腔".into());
+    }
+    None
+}
+
+fn evaluate_voice_trigger(
+    cfg_voice_enabled: bool,
+    target_allows_voice: bool,
+    driver_supports_voice: bool,
+    is_sensitive: bool,
+    inbound_has_voice: bool,
+    text: &str,
+) -> Option<(&'static str, Option<String>)> {
+    if !cfg_voice_enabled || !target_allows_voice || !driver_supports_voice || is_sensitive {
+        return None;
+    }
+    if inbound_has_voice {
+        return Some(("inbound_voice", detect_requested_dialect(text)));
+    }
+    if detect_explicit_voice_request(text) {
+        return Some(("explicit_request", detect_requested_dialect(text)));
+    }
+    None
+}
+
+fn prepare_voice_and_text_delivery(
+    owner_bubbles: &[String],
+    is_expert_run: bool,
+    max_voice_chars: usize,
+    long_summary_chars: usize,
+) -> (String, Vec<String>) {
+    let joined = owner_bubbles.join(" ");
+    let full_clean = sanitize_text_for_speech(&joined, max_voice_chars.saturating_mul(4).max(200));
+    if !is_expert_run && full_clean.chars().count() <= max_voice_chars {
+        (full_clean, Vec::new())
+    } else {
+        let summary = sanitize_text_for_speech(&joined, long_summary_chars);
+        (summary, owner_bubbles.to_vec())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2816,5 +3072,45 @@ mod tests {
         // 4 unprompted replies in 5m -> circuit-break unprompted, but still allow explicit @mention
         assert_eq!(guard.check_group_budget_exceeded(key, false), Some(4));
         assert_eq!(guard.check_group_budget_exceeded(key, true), None);
+    }
+
+    #[test]
+    fn voice_trigger_matches_inbound_voice_and_explicit_request_while_blocking_sensitive() {
+        let r1 = evaluate_voice_trigger(true, true, true, false, true, "你今天食咗饭未呀");
+        assert_eq!(r1, Some(("inbound_voice", Some("粤语".to_string()))));
+
+        let r2 = evaluate_voice_trigger(true, true, true, false, false, "用东北话发语音跟我唠两句");
+        assert_eq!(r2, Some(("explicit_request", Some("东北话".to_string()))));
+
+        assert_eq!(
+            evaluate_voice_trigger(true, true, true, false, false, "你觉得用Python语言还是Rust好？"),
+            None
+        );
+
+        assert_eq!(
+            evaluate_voice_trigger(true, true, true, true, true, "快给我转账500块"),
+            None
+        );
+
+        assert_eq!(
+            evaluate_voice_trigger(true, false, true, false, true, "哈喽"),
+            None
+        );
+    }
+
+    #[test]
+    fn long_reply_and_expert_mode_split_into_short_voice_summary_plus_full_text() {
+        let short = vec!["【AI - Mochi】\n好嘞，今晚七点不见不散呀！".to_string()];
+        let (spoken, follow) = prepare_voice_and_text_delivery(&short, false, 80, 60);
+        assert_eq!(spoken, "好嘞，今晚七点不见不散呀！");
+        assert!(follow.is_empty());
+
+        let long_expert = vec![
+            "【AI - Mochi · 专家模式】\n核心结论：这份摸底表只针对近两年未就业毕业生，你已经工作交社保了，完全不用填。".to_string(),
+            "详细拆解：1. 背景是常规摸底；2. 不填无任何后果；3. 切勿在群里发身份证号。".to_string(),
+        ];
+        let (spoken2, follow2) = prepare_voice_and_text_delivery(&long_expert, true, 80, 60);
+        assert!(spoken2.chars().count() <= 60);
+        assert_eq!(follow2.len(), 2);
     }
 }

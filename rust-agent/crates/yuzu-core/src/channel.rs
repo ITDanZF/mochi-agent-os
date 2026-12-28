@@ -52,6 +52,8 @@ pub struct ChannelCapabilities {
     pub supports_mentions: bool,
     pub supports_images: bool,
     pub supports_voice_transcribe: bool,
+    #[serde(default)]
+    pub supports_voice_send: bool,
     pub supports_moments_or_feed: bool,
     pub supports_friend_requests: bool,
     pub max_single_message_chars: usize,
@@ -141,6 +143,12 @@ impl CanonicalEvent {
             })
             .collect()
     }
+
+    pub fn has_voice_input(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::AudioTranscript { .. }))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +161,10 @@ pub enum ActionIntent {
         mentions: Vec<String>,
         attachments: Vec<PathBuf>,
         ai_tag: Option<String>,
+        #[serde(default)]
+        voice_wav_path: Option<PathBuf>,
+        #[serde(default)]
+        voice_duration_secs: Option<f32>,
     },
     SendAlert {
         severity: String,

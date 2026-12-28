@@ -1,0 +1,82 @@
+#!/lsiopy/bin/python3
+"""Lightweight self-contained Edge-TTS helper (zero ffmpeg, zero GPU).
+Synthesizes text via Microsoft Edge Neural TTS, decodes MP3 with miniaudio,
+pads 300ms leading + 350ms trailing silence to prevent WeChat 4.1 clipping,
+and writes a standard 24kHz 16-bit mono WAV file.
+"""
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+import wave
+
+# Support optional runtime site directory if installed outside default site-packages
+if os.path.isdir("/tmp/tts_py") and "/tmp/tts_py" not in sys.path:
+    sys.path.insert(0, "/tmp/tts_py")
+
+import edge_tts
+import miniaudio
+
+
+async def synthesize(text: str, voice: str, rate: str, out_wav: str) -> dict:
+    tmp_mp3 = f"{out_wav}.mp3"
+    try:
+        comm = edge_tts.Communicate(text=text, voice=voice, rate=rate)
+        await comm.save(tmp_mp3)
+        dec = miniaudio.decode_file(
+            tmp_mp3,
+            output_format=miniaudio.SampleFormat.SIGNED16,
+            nchannels=1,
+            sample_rate=24000,
+        )
+        lead_silence = b"\x00\x00" * int(24000 * 0.30)
+        tail_silence = b"\x00\x00" * int(24000 * 0.35)
+        pcm = lead_silence + dec.samples.tobytes() + tail_silence
+        with wave.open(out_wav, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(pcm)
+        os.chmod(out_wav, 0o644)
+        duration = round(len(pcm) / (24000 * 2), 2)
+        return {
+            "ok": True,
+            "wav_path": out_wav,
+            "voice": voice,
+            "duration_secs": duration,
+            "bytes": len(pcm),
+        }
+    finally:
+        if os.path.exists(tmp_mp3):
+            try:
+                os.remove(tmp_mp3)
+            except OSError:
+                pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--text", required=True)
+    parser.add_argument("--voice", default="zh-CN-XiaoyiNeural")
+    parser.add_argument("--rate", default="+0%")
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+
+    text = args.text.strip()
+    if not text:
+        print(json.dumps({"ok": False, "error": "empty speech text"}, ensure_ascii=False))
+        return 1
+
+    try:
+        res = asyncio.run(synthesize(text, args.voice, args.rate, args.out))
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

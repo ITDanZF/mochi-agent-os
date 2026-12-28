@@ -154,6 +154,8 @@ struct UpsertTargetPayload {
     enable_mentions: bool,
     #[serde(default = "default_true")]
     enable_memes: bool,
+    #[serde(default)]
+    allow_voice_reply: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +171,7 @@ struct PatchTargetPayload {
     model_policy: Option<String>,
     enable_memes: Option<bool>,
     multi_bubble: Option<bool>,
+    allow_voice_reply: Option<bool>,
 }
 
 fn default_user_type() -> String { "user".into() }
@@ -432,6 +435,7 @@ async fn api_upsert_target(
                 enable_scroll_catchup: true,
                 introduced: false,
                 auto_expert_on_serious: None,
+                allow_voice_reply: payload.allow_voice_reply,
             };
 
             if let Some(existing) = cfg.targets.iter_mut().find(|t| t.name == name) {
@@ -506,6 +510,7 @@ async fn api_patch_target(
                 }
                 if let Some(v) = payload.enable_memes { t.enable_memes = v; }
                 if let Some(v) = payload.multi_bubble { t.multi_bubble = v; }
+                if payload.allow_voice_reply.is_some() { t.allow_voice_reply = payload.allow_voice_reply; }
             }
         })
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e.to_string()}))))?;

@@ -15,8 +15,8 @@ use crate::ocr::{OcrEngine, OcrLine, TesseractOcrEngine};
 use crate::x11::{
     capture_root_region_bg, capture_wechat_image_viewer_hd, capture_window_bg, click_abs_screen,
     click_window_rel, find_wechat_window, paste_image_and_send, paste_text_and_send,
-    press_escape_key, read_clipboard_text, right_click_window_rel, search_and_open_chat,
-    WindowRect,
+    press_escape_key, read_clipboard_text, record_and_send_voice_wav, right_click_window_rel,
+    search_and_open_chat, WindowRect,
 };
 use anyhow::{bail, Result};
 use async_trait::async_trait;
@@ -534,7 +534,7 @@ impl DriverRuntimeInner {
                                     rect,
                                     click_x,
                                     click_y,
-                                    &["复制链接", "复制网址"],
+                                    &["复制链接", "复制网址", "Copy Link"],
                                 )
                                 .await
                             {
@@ -703,7 +703,7 @@ impl DriverRuntimeInner {
                             rect,
                             click_x,
                             click_y,
-                            &["复制链接", "复制网址"],
+                            &["复制链接", "复制网址", "Copy Link"],
                         )
                         .await
                     {
@@ -819,7 +819,7 @@ impl DriverRuntimeInner {
                             rect,
                             click_x,
                             click_y,
-                            &["转文字", "转为文字"],
+                            &["转文字", "转为文字", "Convert to Text"],
                         )
                         .await
                     {
@@ -982,6 +982,8 @@ impl DriverRuntimeInner {
         target: &str,
         bubbles: &[String],
         attachments: &[PathBuf],
+        voice_wav_path: Option<&Path>,
+        voice_duration_secs: Option<f32>,
     ) -> Result<ActionReceipt> {
         self.assert_whitelisted(target)?;
         let Some((win, rect)) = find_wechat_window()? else {
@@ -1024,6 +1026,18 @@ impl DriverRuntimeInner {
         }
 
         let mut sent_count = 0usize;
+        if let Some(vp) = voice_wav_path {
+            if vp.exists() {
+                let dur = voice_duration_secs.unwrap_or(5.0);
+                let res = record_and_send_voice_wav(win, rect, vp, dur).await;
+                let _ = std::fs::remove_file(vp);
+                res?;
+                sent_count += 1;
+                if !bubbles.is_empty() || !attachments.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(550)).await;
+                }
+            }
+        }
         for (idx, bubble) in bubbles.iter().enumerate() {
             paste_text_and_send(win, rect, bubble).await?;
             sent_count += 1;
@@ -1275,9 +1289,21 @@ impl WeChatDriver {
                         target,
                         bubbles,
                         attachments,
+                        voice_wav_path,
+                        voice_duration_secs,
                         reply,
                     } => {
-                        let _ = reply.send(inner.atomic_send_inner(&target, &bubbles, &attachments).await);
+                        let _ = reply.send(
+                            inner
+                                .atomic_send_inner(
+                                    &target,
+                                    &bubbles,
+                                    &attachments,
+                                    voice_wav_path.as_deref(),
+                                    voice_duration_secs,
+                                )
+                                .await,
+                        );
                     }
                 }
             }
@@ -1511,6 +1537,7 @@ impl ChannelDriver for WeChatDriver {
             supports_mentions: true,
             supports_images: true,
             supports_voice_transcribe: true,
+            supports_voice_send: true,
             supports_moments_or_feed: false,
             supports_friend_requests: false,
             max_single_message_chars: 100,
@@ -1609,10 +1636,18 @@ impl ChannelDriver for WeChatDriver {
                 thread_title,
                 segments,
                 attachments,
+                voice_wav_path,
+                voice_duration_secs,
                 ..
             } => {
                 self.actor
-                    .atomic_send(thread_title, segments, attachments)
+                    .atomic_send(
+                        thread_title,
+                        segments,
+                        attachments,
+                        voice_wav_path,
+                        voice_duration_secs,
+                    )
                     .await
             }
             ActionIntent::SendAlert { title, body, attachment, .. } => {
@@ -1631,7 +1666,7 @@ impl ChannelDriver for WeChatDriver {
                     atts.push(p);
                 }
                 self.actor
-                    .atomic_send(owner, vec![format!("[告警] {title}\n{body}")], atts)
+                    .atomic_send(owner, vec![format!("[告警] {title}\n{body}")], atts, None, None)
                     .await
             }
         }
@@ -1802,14 +1837,22 @@ fn classify_left_media_card(
     if !is_latest_after_reply {
         return LeftMediaKind::PhotoOrSticker;
     }
-    if sidebar_preview.contains("[小程序]") || sidebar_preview.contains("小程序]") {
+    if sidebar_preview.contains("[小程序]")
+        || sidebar_preview.contains("小程序]")
+        || sidebar_preview.contains("[Mini Program]")
+    {
         return LeftMediaKind::MiniProgram;
     }
-    if sidebar_preview.contains("[链接]") || sidebar_preview.contains("链接]") {
+    if sidebar_preview.contains("[链接]")
+        || sidebar_preview.contains("链接]")
+        || sidebar_preview.contains("[Link]")
+    {
         return LeftMediaKind::LinkCard;
     }
     if !sidebar_preview.contains("图片")
         && !sidebar_preview.contains("表情")
+        && !sidebar_preview.contains("[Photo]")
+        && !sidebar_preview.contains("[Sticker]")
         && mw >= 210
         && (78..=155).contains(&mh)
         && mw * 10 >= mh * 16
@@ -1821,7 +1864,7 @@ fn classify_left_media_card(
 
 fn clean_card_title_from_preview(preview: &str) -> String {
     let mut s = preview.trim();
-    for prefix in ["[链接]", "[小程序]", "链接]", "小程序]"] {
+    for prefix in ["[链接]", "[小程序]", "链接]", "小程序]", "[Link]", "[Mini Program]"] {
         if let Some(rest) = s.strip_prefix(prefix) {
             s = rest.trim();
         }
@@ -1857,22 +1900,27 @@ fn parse_voice_bubble_seconds(text: &str) -> Option<u32> {
     (1..=60).contains(&secs).then_some(secs)
 }
 
-/// Safe OCR-anchored context-menu matcher:
-/// Matches ONLY explicit safe target labels (`转文字`, `复制链接`, etc.) on short menu-sized lines,
-/// and strictly rejects any line containing destructive actions (`删除`, `撤回`, `清空`, `举报`, etc.).
+/// Safe OCR-anchored context-menu matcher (Chinese + English WeChat UI):
+/// Matches ONLY explicit safe target labels (`转文字`, `复制链接`, `Convert to Text`, `Copy Link`, etc.)
+/// on short menu-sized lines, and strictly rejects any line containing destructive actions.
 fn find_safe_menu_item_coords(lines: &[OcrLine], target_labels: &[&str]) -> Option<(f32, f32)> {
     const DANGEROUS_MENU_WORDS: &[&str] = &[
         "删除", "撤回", "清空", "举报", "投诉", "多选", "转发", "引用", "收藏", "退出",
+        "delete", "recall", "forward", "report", "multi-select", "favorite", "quote",
     ];
     for line in lines {
         let compact: String = line.text.chars().filter(|c| !c.is_whitespace()).collect();
-        if compact.is_empty() || compact.chars().count() > 10 {
+        if compact.is_empty() || compact.chars().count() > 18 {
             continue;
         }
-        if DANGEROUS_MENU_WORDS.iter().any(|bad| compact.contains(bad)) {
+        let compact_low = compact.to_lowercase();
+        if DANGEROUS_MENU_WORDS.iter().any(|bad| compact_low.contains(bad)) {
             continue;
         }
-        if target_labels.iter().any(|lbl| compact.contains(lbl)) {
+        if target_labels.iter().any(|lbl| {
+            let lbl_compact: String = lbl.chars().filter(|c| !c.is_whitespace()).collect();
+            compact_low.contains(&lbl_compact.to_lowercase())
+        }) {
             return Some((line.cx(), (line.top + line.bottom) * 0.5));
         }
     }

@@ -1191,9 +1191,17 @@
               </select>
             </div>
             <div class="field">
-              <label for="mNote">关系/群聊背景备注</label>
-              <input class="input" id="mNote" type="text" placeholder="例如：熟人朋友，说话轻松自然即可" />
+              <label for="mVoice">免费语音回复（Edge-TTS）</label>
+              <select class="select" id="mVoice">
+                <option value="auto">默认（私聊开 / 群聊关）</option>
+                <option value="true">强制开启（对方发语音或要求时）</option>
+                <option value="false">关闭语音回复</option>
+              </select>
             </div>
+          </div>
+          <div class="field">
+            <label for="mNote">关系/群聊背景备注</label>
+            <input class="input" id="mNote" type="text" placeholder="例如：熟人朋友，说话轻松自然即可" />
           </div>
         </div>
         <div class="modal-ft">
@@ -1615,6 +1623,8 @@
       document.getElementById('mSkill').value = target ? (target.skill_name || '') : '';
       document.getElementById('mModelPolicy').value = target ? (target.model_policy || 'balanced') : 'balanced';
       document.getElementById('mMemes').value = target ? String(target.enable_memes !== false) : 'true';
+      document.getElementById('mVoice').value =
+        target && typeof target.allow_voice_reply === 'boolean' ? String(target.allow_voice_reply) : 'auto';
       document.getElementById('mNote').value = target ? (target.custom_note || '') : '';
       syncModalSegments();
 
@@ -1679,6 +1689,10 @@
             skill_name: document.getElementById('mSkill').value,
             model_policy: document.getElementById('mModelPolicy').value,
             enable_memes: document.getElementById('mMemes').value === 'true',
+            allow_voice_reply:
+              document.getElementById('mVoice').value === 'auto'
+                ? null
+                : document.getElementById('mVoice').value === 'true',
             custom_note: document.getElementById('mNote').value.trim(),
           }),
         });

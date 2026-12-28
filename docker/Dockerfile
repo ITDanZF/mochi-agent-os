@@ -31,6 +31,8 @@ ENV WECHAT_CONTAINER_MODE=1 \
     XAUTHORITY=/config/.XDG/Xauthority \
     PIXELFLUX_WAYLAND=false \
     TZ=Asia/Shanghai \
+    LANG=zh_CN.UTF-8 \
+    LANGUAGE=zh_CN:zh \
     LC_ALL=zh_CN.UTF-8 \
     NOVNC_URL="http://127.0.0.1:18767/"
 
@@ -39,10 +41,14 @@ WORKDIR /app
 # 1. Prefer IPv4 in getaddrinfo (prevents WSL2 Docker IPv6 unreachable delays)
 RUN echo "precedence ::ffff:0:0/96  100" >> /etc/gai.conf
 
-# 2. Install native C++ Tesseract Chinese OCR (ZERO Python Agent runtime!)
+# 2. Install native C++ Tesseract Chinese OCR + lightweight free Edge-TTS/miniaudio (zero ffmpeg, zero GPU)
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-chi-sim \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && /lsiopy/bin/pip3 install --no-cache-dir edge-tts miniaudio
+
+COPY docker/yuzu-edge-tts /usr/local/bin/yuzu-edge-tts
+RUN sed -i 's/\r$//' /usr/local/bin/yuzu-edge-tts && chmod 755 /usr/local/bin/yuzu-edge-tts
 
 # 3. Optional: Pre-install clean official Linux `agy` CLI binary (ZERO credentials baked!)
 RUN if [ "$INSTALL_AGY" = "true" ]; then \

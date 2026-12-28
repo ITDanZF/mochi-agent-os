@@ -12,6 +12,7 @@ export MOCHI_DATA_DIR="${MOCHI_DATA_DIR:-/app/data}"
 export MOCHI_PERSONA_DIR="${MOCHI_PERSONA_DIR:-/app/persona}"
 export MOCHI_ASSETS_DIR="${MOCHI_ASSETS_DIR:-/app/assets/expressions}"
 export LANG=zh_CN.UTF-8
+export LANGUAGE=zh_CN:zh
 export LC_ALL=zh_CN.UTF-8
 
 # Wait briefly for Selkies Xvfb :1 authority file
@@ -21,6 +22,20 @@ for _ in $(seq 1 30); do
   fi
   sleep 0.5
 done
+
+# Ensure host-independent PulseAudio virtual microphone is ready inside container (zero hardware needed)
+if [ -S /config/.XDG/pulse/native ]; then
+  su -s /bin/sh abc -c '
+    export XDG_RUNTIME_DIR=/config/.XDG
+    if ! pactl list short sinks 2>/dev/null | grep -q yuzu_voice_sink; then
+      pactl load-module module-null-sink sink_name=yuzu_voice_sink sink_properties=device.description=Yuzu_Voice_Sink >/dev/null 2>&1 || true
+    fi
+    if ! pactl list short sources 2>/dev/null | grep -q alsa_input.pci-0000_00_1f.3.analog-stereo; then
+      pactl load-module module-virtual-source source_name=alsa_input.pci-0000_00_1f.3.analog-stereo master=yuzu_voice_sink.monitor "source_properties=\"device.description=Built-in_Audio_Analog_Stereo device.class=sound device.form_factor=microphone device.bus=pci device.bus_path=pci-0000:00:1f.3 device.api=alsa\"" >/dev/null 2>&1 || true
+    fi
+    pactl set-default-source alsa_input.pci-0000_00_1f.3.analog-stereo >/dev/null 2>&1 || true
+  ' || true
+fi
 
 cd /app
 exec /usr/local/bin/yuzu-agent
