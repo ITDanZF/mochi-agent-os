@@ -846,6 +846,108 @@ pub async fn record_and_send_voice_wav(
     bail!("x11 voice recording is only available inside the Linux sandbox container")
 }
 
+/// Computes the OCR-optimal WeChat main window rectangle for any Selkies/X11 screen size:
+/// roomy enough that titles, cards, bubbles, and buttons never crowd, while staying strictly
+/// inside the visible desktop viewport above the bottom taskbar.
+pub fn compute_optimal_wechat_rect(screen_w: u32, screen_h: u32) -> WindowRect {
+    let usable_w = screen_w.saturating_sub(24).max(640);
+    let usable_h = screen_h.saturating_sub(68).max(520);
+    let target_w = if usable_w >= 820 {
+        usable_w.clamp(820, 1120)
+    } else {
+        usable_w
+    };
+    let target_h = if usable_h >= 680 {
+        usable_h.clamp(680, 860)
+    } else {
+        usable_h
+    };
+    let x = ((screen_w.saturating_sub(target_w)) / 2).max(8) as i32;
+    let y = 16i32;
+    WindowRect {
+        x,
+        y,
+        width: target_w,
+        height: target_h,
+    }
+}
+
+/// Returns `true` ONLY when an already-logged-in WeChat main window (`width >= 520`) has
+/// genuinely abnormal or off-screen geometry that harms OCR accuracy.
+pub fn window_needs_auto_fit(rect: WindowRect, screen_w: u32, screen_h: u32) -> bool {
+    if rect.width < 520 || screen_w < 640 || screen_h < 500 {
+        return false;
+    }
+    let too_narrow = rect.width < 800 && screen_w >= 840;
+    let too_short = rect.height < 580 && screen_h >= 650;
+    let oversized = rect.width > 1440 || rect.height > 1020;
+    let off_screen = rect.x < 0
+        || rect.y < 0
+        || (rect.x as u32 + rect.width) > screen_w.saturating_add(8)
+        || (rect.y as u32 + rect.height) > screen_h.saturating_sub(28);
+    too_narrow || too_short || oversized || off_screen
+}
+
+#[cfg(target_os = "linux")]
+pub async fn get_display_geometry() -> Result<(u32, u32)> {
+    use tokio::process::Command;
+    let out = Command::new("xdotool")
+        .arg("getdisplaygeometry")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    let parts: Vec<u32> = s
+        .split_whitespace()
+        .filter_map(|p| p.parse::<u32>().ok())
+        .collect();
+    if parts.len() >= 2 && parts[0] >= 320 && parts[1] >= 240 {
+        Ok((parts[0], parts[1]))
+    } else {
+        Ok((1280, 900))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn get_display_geometry() -> Result<(u32, u32)> {
+    Ok((1280, 900))
+}
+
+#[cfg(target_os = "linux")]
+pub async fn fit_wechat_window_to_screen(win: u32) -> Result<WindowRect> {
+    use tokio::process::Command;
+    let (sw, sh) = get_display_geometry().await?;
+    let target = compute_optimal_wechat_rect(sw, sh);
+    let _ = Command::new("xdotool")
+        .args([
+            "windowactivate",
+            "--sync",
+            &win.to_string(),
+            "windowmove",
+            "--sync",
+            &win.to_string(),
+            &target.x.to_string(),
+            &target.y.to_string(),
+            "windowsize",
+            "--sync",
+            &win.to_string(),
+            &target.width.to_string(),
+            &target.height.to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(280)).await;
+    Ok(target)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn fit_wechat_window_to_screen(_win: u32) -> Result<WindowRect> {
+    bail!("window auto-fit is only available inside the Linux sandbox container")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,5 +965,39 @@ mod tests {
         let trimmed = trim_viewer_chrome(&DynamicImage::ImageRgb8(rgb));
         assert!(trimmed.width() >= 290 && trimmed.width() <= 310, "w={}", trimmed.width());
         assert!(trimmed.height() >= 560 && trimmed.height() <= 605, "h={}", trimmed.height());
+    }
+
+    #[test]
+    fn computes_optimal_wechat_rect_for_various_viewports_and_flags_abnormal_windows() {
+        // Selkies 986x936 viewport -> fits cleanly inside without overflowing
+        let r_selkies = compute_optimal_wechat_rect(986, 936);
+        assert_eq!(r_selkies.width, 962);
+        assert_eq!(r_selkies.height, 860);
+        assert!(r_selkies.x >= 8 && (r_selkies.x as u32 + r_selkies.width) <= 986);
+        assert!(!window_needs_auto_fit(r_selkies, 986, 936));
+
+        // 1920x1080 monitor -> caps at OCR golden window 1120x860
+        let r_1080 = compute_optimal_wechat_rect(1920, 1080);
+        assert_eq!(r_1080.width, 1120);
+        assert_eq!(r_1080.height, 860);
+
+        // Login window (< 520px) is NEVER auto-resized
+        assert!(!window_needs_auto_fit(
+            WindowRect { x: 100, y: 100, width: 320, height: 420 },
+            986,
+            936
+        ));
+
+        // Narrow or off-screen main window triggers auto-fit
+        assert!(window_needs_auto_fit(
+            WindowRect { x: 20, y: 20, width: 700, height: 640 },
+            986,
+            936
+        ));
+        assert!(window_needs_auto_fit(
+            WindowRect { x: -40, y: 20, width: 880, height: 640 },
+            986,
+            936
+        ));
     }
 }

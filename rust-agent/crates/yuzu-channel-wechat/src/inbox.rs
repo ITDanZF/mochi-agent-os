@@ -65,10 +65,11 @@ impl FrameDiffer {
     }
 }
 
-/// Dynamically calibrates the sidebar right boundary (and nav rail width) from the live frame
-/// by locating the active WeChat green selection bar (`#07C160`) or sidebar vertical divider.
-/// Prevents header title clipping (e.g. cutting the leading prefix off a chat title) whenever the user
-/// drags the sidebar narrower/wider or resizes the WeChat window.
+/// Dynamically calibrates WeChat UI pane boundaries directly from the live frame:
+/// 1) Sidebar right edge & nav rail width: primary from active green row (`#07C160`),
+///    fallback from vertical sidebar/chat-pane background step when no green row is visible.
+/// 2) Chat header bottom seam (`header_bottom_px`) and input-box top seam (`input_height_px`)
+///    from crisp horizontal divider lines across the chat pane.
 pub fn calibrate_geometry_from_frame(
     img: &DynamicImage,
     base: &UiGeometryConfig,
@@ -91,14 +92,28 @@ pub fn calibrate_geometry_from_frame(
     }
 
     // Active sidebar row is ~65px tall (~21 sampled rows at step 3); require >= 8 green samples per column.
+    // Scan strictly along the FIRST contiguous green band starting at the nav-rail boundary (40..=100)
+    // and stop on >= 12 consecutive non-green columns so green outgoing chat bubbles in the right pane
+    // can NEVER pull `right_edge` across the sidebar/chat-pane gap!
     let mut left_edge: Option<u32> = None;
     let mut right_edge: Option<u32> = None;
+    let mut gap_after_green = 0u32;
     for (x, &cnt) in col_green.iter().enumerate().skip(40) {
         if cnt >= 8 {
             if left_edge.is_none() {
+                if x > 104 {
+                    // Past the nav-rail zone without seeing a sidebar row: any green here is in the chat pane.
+                    break;
+                }
                 left_edge = Some(x as u32);
             }
             right_edge = Some(x as u32);
+            gap_after_green = 0;
+        } else if left_edge.is_some() {
+            gap_after_green += 1;
+            if gap_after_green >= 12 {
+                break;
+            }
         }
     }
 
@@ -110,7 +125,85 @@ pub fn calibrate_geometry_from_frame(
                 eff.nav_rail_width_px = lx;
             }
         }
+    } else {
+        // Fallback when active green row is scrolled off-screen: detect crisp vertical divider
+        // between left session list and right chat pane across x in 170..max_scan_x.
+        let mut best_x: Option<(u32, u64)> = None;
+        for x in 170..max_scan_x.saturating_sub(4) {
+            let mut seam_hits = 0u32;
+            let mut seam_score = 0u64;
+            let mut total = 0u32;
+            for y in (90..h.saturating_sub(40)).step_by(6) {
+                total += 1;
+                let pl = rgb.get_pixel(x - 1, y);
+                let pm = rgb.get_pixel(x, y);
+                let pr = rgb.get_pixel(x + 1, y);
+                let lum_l = (pl[0] as i32 + pl[1] as i32 + pl[2] as i32) / 3;
+                let lum_m = (pm[0] as i32 + pm[1] as i32 + pm[2] as i32) / 3;
+                let lum_r = (pr[0] as i32 + pr[1] as i32 + pr[2] as i32) / 3;
+                let dl = (lum_m - lum_l).abs();
+                let dr = (lum_m - lum_r).abs();
+                // Prefer exact 1px divider seam peaking above/below both neighbors, else crisp step
+                if (dl >= 6 && dr >= 6) || (lum_l - lum_r).abs() >= 6 && (dl >= 6 || dr >= 6) {
+                    seam_hits += 1;
+                    seam_score += (dl + dr) as u64;
+                }
+            }
+            if total > 10 && seam_hits * 100 >= total * 72 {
+                if best_x.map_or(true, |(_, bs)| seam_score > bs) {
+                    best_x = Some((x + 1, seam_score));
+                }
+            }
+        }
+        if let Some((div_x, _)) = best_x {
+            eff.sidebar_right_px = div_x;
+        }
     }
+
+    // Helper: checks if horizontal row `y` across the chat pane is a uniform 1px divider seam
+    let pane_x0 = (eff.sidebar_right_px + 24).min(w.saturating_sub(40));
+    let pane_x1 = w.saturating_sub(24).max(pane_x0 + 20);
+    let is_horizontal_divider = |y: u32| -> bool {
+        if y < 4 || y + 4 >= h {
+            return false;
+        }
+        let mut seam_hits = 0u32;
+        let mut total = 0u32;
+        for x in (pane_x0..pane_x1).step_by(6) {
+            total += 1;
+            let pa = rgb.get_pixel(x, y - 3);
+            let pm = rgb.get_pixel(x, y);
+            let pb = rgb.get_pixel(x, y + 3);
+            let la = (pa[0] as i32 + pa[1] as i32 + pa[2] as i32) / 3;
+            let lm = (pm[0] as i32 + pm[1] as i32 + pm[2] as i32) / 3;
+            let lb = (pb[0] as i32 + pb[1] as i32 + pb[2] as i32) / 3;
+            if (lm - la).abs() >= 6 && (lm - lb).abs() >= 6 && (la - lb).abs() <= 14 {
+                seam_hits += 1;
+            }
+        }
+        total >= 16 && seam_hits * 100 >= total * 72
+    };
+
+    // Detect chat header bottom divider (y in 58..=104)
+    for y in 58..=104u32.min(h.saturating_sub(120)) {
+        if is_horizontal_divider(y) {
+            eff.header_bottom_px = y + 1;
+            break;
+        }
+    }
+
+    // Detect input box top divider (y in h-260..=h-105), scanning upward from bottom
+    let in_min_y = h.saturating_sub(260).max(eff.header_bottom_px + 120);
+    let in_max_y = h.saturating_sub(105);
+    if in_max_y > in_min_y {
+        for y in (in_min_y..=in_max_y).rev() {
+            if is_horizontal_divider(y) {
+                eff.input_height_px = h.saturating_sub(y);
+                break;
+            }
+        }
+    }
+
     eff
 }
 
@@ -830,5 +923,46 @@ mod tests {
         let eff = calibrate_geometry_from_frame(&DynamicImage::ImageRgb8(rgb), &base);
         assert_eq!(eff.sidebar_right_px, 258);
         assert_eq!(eff.nav_rail_width_px, 64);
+    }
+
+    #[test]
+    fn calibrates_vertical_and_horizontal_dividers_without_green_row() {
+        let mut rgb = RgbImage::from_pixel(960, 820, Rgb([25, 25, 25]));
+        // Sidebar slightly lighter dark gray (#202020 = 32) up to x=275, divider line at x=275 (#383838 = 56)
+        for y in 0..820 {
+            for x in 64..275 {
+                rgb.put_pixel(x, y, Rgb([32, 32, 32]));
+            }
+            rgb.put_pixel(275, y, Rgb([56, 56, 56]));
+        }
+        // Chat header horizontal divider at y=86 and input divider at y=640 (input_h = 180)
+        for x in 276..960 {
+            rgb.put_pixel(x, 86, Rgb([48, 48, 48]));
+            rgb.put_pixel(x, 640, Rgb([48, 48, 48]));
+        }
+        let eff = calibrate_geometry_from_frame(&DynamicImage::ImageRgb8(rgb), &UiGeometryConfig::default());
+        assert_eq!(eff.sidebar_right_px, 276);
+        assert_eq!(eff.header_bottom_px, 87);
+        assert_eq!(eff.input_height_px, 180);
+    }
+
+    #[test]
+    fn green_outgoing_chat_bubble_never_corrupts_sidebar_right_edge() {
+        let mut rgb = RgbImage::from_pixel(962, 860, Rgb([30, 30, 30]));
+        // Active sidebar row spanning x=61..259, y=81..146
+        for y in 81..146 {
+            for x in 61..259 {
+                rgb.put_pixel(x, y, Rgb([7, 193, 96]));
+            }
+        }
+        // Long green outgoing message bubble inside the chat pane spanning x=395..780 (crossing 0.45*w=432!)
+        for y in 200..440 {
+            for x in 395..780 {
+                rgb.put_pixel(x, y, Rgb([40, 181, 97]));
+            }
+        }
+        let eff = calibrate_geometry_from_frame(&DynamicImage::ImageRgb8(rgb), &UiGeometryConfig::default());
+        assert_eq!(eff.nav_rail_width_px, 61);
+        assert_eq!(eff.sidebar_right_px, 259);
     }
 }

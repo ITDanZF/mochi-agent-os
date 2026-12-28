@@ -949,6 +949,7 @@
             <button type="button" class="seg-btn" data-mode="draft">草稿模式</button>
             <button type="button" class="seg-btn" data-mode="observe">仅观察</button>
           </div>
+          <button type="button" class="btn" id="btnFitWindow" title="按当前沙箱桌面视口自动调整微信窗口到最佳 OCR 比例">自适应校准窗口</button>
           <button type="button" class="btn" id="btnTopRefresh">刷新状态</button>
         </div>
       </header>
@@ -2305,7 +2306,23 @@
       }
     });
 
-    /* ---------------- Top Refresh & Lightweight Health Poll ---------------- */
+    /* ---------------- Adaptive WeChat Window Fit & Top Refresh ---------------- */
+    document.getElementById('btnFitWindow').addEventListener('click', async () => {
+      const btn = document.getElementById('btnFitWindow');
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spin"></span>校准中';
+      try {
+        const res = await api('/api/wechat/fit-window', { method: 'POST' });
+        toast(res.detail || '微信窗口已自适应校准', 'ok');
+        await pollLightweightHealth();
+      } catch (err) {
+        toast(`校准失败：${err.message}`, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '自适应校准窗口';
+      }
+    });
+
     document.getElementById('btnTopRefresh').addEventListener('click', async () => {
       const btn = document.getElementById('btnTopRefresh');
       btn.disabled = true;

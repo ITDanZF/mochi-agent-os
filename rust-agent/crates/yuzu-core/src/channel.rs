@@ -205,6 +205,11 @@ pub trait ChannelDriver: Send + Sync {
     async fn inspect_thread(&self, _target: &str) -> anyhow::Result<Vec<CanonicalEvent>> {
         Ok(Vec::new())
     }
+    /// Adaptively resizes and repositions the channel window to the optimal OCR geometry for the
+    /// current display viewport (no-op for headless/API channels).
+    async fn fit_window(&self) -> anyhow::Result<String> {
+        Ok("当前驱动不支持窗口自适应调整".into())
+    }
     async fn poll_events(&self) -> anyhow::Result<Vec<CanonicalEvent>>;
     async fn execute(&self, intent: ActionIntent) -> anyhow::Result<ActionReceipt>;
 }

@@ -865,11 +865,20 @@ async fn handle_owner_zone_turn(
              • /add_group <群名> — 添加群聊白名单（仅 @我 回复）\n\
              • /del <名称> — 从白名单移除\n\
              • /myname <微信昵称> — 设置你的微信昵称用于群聊 @我 匹配\n\
+             • /fit — 按当前桌面分辨率自适应校准微信窗口到最佳 OCR 比例\n\
              • /voice [粤语|东北话|陕西话|台湾腔] <内容> — 免费 Edge-TTS 发送微信原生语音条\n\
              • 直接发「Mochi ...」或「/mochi ...」即可实时调用模型按难度生成回复\n\
              [{tag}]"
         );
         send_owner_reply(help).await;
+        return;
+    }
+
+    if trimmed == "/fit" || trimmed == "/fitwindow" {
+        match driver.fit_window().await {
+            Ok(detail) => send_owner_reply(format!("{detail} [{tag}]")).await,
+            Err(e) => send_owner_reply(format!("自适应校准微信窗口失败：{e} [{tag}]")).await,
+        }
         return;
     }
 
@@ -1465,6 +1474,25 @@ async fn run_live_skill_reply(
                 "【群聊严肃资料防吐槽护栏】当前为群聊，未显式提「专家模式」时不自动切长文专家模式（保持 escalate_expert=false）；但若群友发来正式严肃通知/政策/医疗/求助类图文，仍**严禁吐槽抖机灵或乱发表情包**（meme_text 留空），请正经克制回应；若是日常搞笑吐槽与梗图，则正常欢乐接梗。",
             );
         }
+    }
+    if let Some((_, ref planned_dialect)) = evaluate_voice_trigger(
+        cfg.voice.enabled,
+        ev.target.allows_voice_reply(),
+        driver.capabilities().supports_voice_send,
+        false,
+        ev.inbound_has_voice,
+        &ev.text,
+    ) {
+        if !extra_prompt.trim().is_empty() {
+            extra_prompt.push('\n');
+        }
+        let dialect_hint = planned_dialect
+            .as_deref()
+            .map(|d| format!("（目标方言：{d}，请直接使用地道{d}口语用词）"))
+            .unwrap_or_default();
+        extra_prompt.push_str(&format!(
+            "【原生语音回复能力已就绪】本轮系统会自动把你的回复文字转为微信原生绿色语音条发出{dialect_hint}。请直接用自然口语、简短生动地开口回应（控制在 60 字以内体验最佳，不要带网址或 Markdown 符号），切勿再说“我是纯文字发不了语音”！"
+        ));
     }
     let mut mem_snap = state.memory.load_snapshot(
         zone,
@@ -2825,9 +2853,11 @@ async fn main() -> Result<()> {
     ));
     let driver_list: Vec<Arc<dyn ChannelDriver>> = vec![wechat_driver];
     let mut driver_map: HashMap<String, Arc<dyn ChannelDriver>> = HashMap::new();
+    let mut driver_handles_map: BTreeMap<String, Arc<dyn ChannelDriver>> = BTreeMap::new();
     let mut initial_health: BTreeMap<String, yuzu_core::DriverHealth> = BTreeMap::new();
     for d in &driver_list {
         driver_map.insert(d.channel_id().to_string(), d.clone());
+        driver_handles_map.insert(d.channel_id().to_string(), d.clone());
         initial_health.insert(d.channel_id().to_string(), d.health().await);
     }
 
@@ -2854,6 +2884,7 @@ async fn main() -> Result<()> {
         poll_count: AtomicU64::new(0),
         heartbeat_count: AtomicU64::new(0),
         drivers: RwLock::new(initial_health),
+        driver_handles: RwLock::new(driver_handles_map),
         agent_state: RwLock::new("STARTING".into()),
     });
 

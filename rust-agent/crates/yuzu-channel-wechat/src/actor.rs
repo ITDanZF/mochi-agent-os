@@ -19,6 +19,9 @@ pub enum UiJob<S, R> {
         target: String,
         reply: oneshot::Sender<Result<S>>,
     },
+    FitWindow {
+        reply: oneshot::Sender<Result<String>>,
+    },
     AtomicSend {
         target: String,
         bubbles: Vec<String>,
@@ -94,6 +97,15 @@ where
         let (tx, rx) = oneshot::channel();
         self.high_tx
             .send(UiJob::InspectTarget { target, reply: tx })
+            .await
+            .map_err(|_| anyhow!("UiActor 已关闭"))?;
+        rx.await.map_err(|_| anyhow!("UiActor 响应中断"))?
+    }
+
+    pub async fn fit_window(&self) -> Result<String> {
+        let (tx, rx) = oneshot::channel();
+        self.high_tx
+            .send(UiJob::FitWindow { reply: tx })
             .await
             .map_err(|_| anyhow!("UiActor 已关闭"))?;
         rx.await.map_err(|_| anyhow!("UiActor 响应中断"))?

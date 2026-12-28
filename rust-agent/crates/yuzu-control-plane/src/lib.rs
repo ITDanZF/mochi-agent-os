@@ -43,6 +43,7 @@ pub struct ControlPlaneState {
     pub poll_count: AtomicU64,
     pub heartbeat_count: AtomicU64,
     pub drivers: RwLock<BTreeMap<String, DriverHealth>>,
+    pub driver_handles: RwLock<BTreeMap<String, Arc<dyn yuzu_core::ChannelDriver>>>,
     pub agent_state: RwLock<String>,
 }
 
@@ -189,6 +190,7 @@ pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
         .route("/", get(serve_index))
         .route("/api/health", get(api_health))
         .route("/api/drivers", get(api_list_drivers))
+        .route("/api/wechat/fit-window", post(api_fit_wechat_window))
         .route("/api/logs", get(api_get_logs).delete(api_clear_logs))
         .route("/api/whitelist", get(api_get_whitelist))
         .route("/api/whitelist/settings", put(api_update_whitelist_settings))
@@ -248,6 +250,34 @@ async fn api_list_drivers(State(st): State<Arc<ControlPlaneState>>) -> Json<Valu
         "ok": true,
         "drivers": drivers,
     }))
+}
+
+async fn api_fit_wechat_window(
+    State(st): State<Arc<ControlPlaneState>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let driver = st
+        .driver_handles
+        .read()
+        .expect("driver_handles lock")
+        .get("wechat")
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"detail": "未挂载微信驱动，无法校准窗口"})),
+            )
+        })?;
+    match driver.fit_window().await {
+        Ok(detail) => {
+            st.memory
+                .add_event("wechat", "info", "window_fit", "wechat", &detail);
+            Ok(Json(json!({ "ok": true, "detail": detail })))
+        }
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": format!("校准失败：{e}") })),
+        )),
+    }
 }
 
 async fn api_get_logs(

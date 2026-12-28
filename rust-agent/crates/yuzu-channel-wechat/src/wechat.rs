@@ -15,9 +15,10 @@ use crate::inbox::{
 use crate::ocr::{OcrEngine, OcrLine, TesseractOcrEngine};
 use crate::x11::{
     capture_root_region_bg, capture_wechat_image_viewer_hd, capture_window_bg, click_abs_screen,
-    click_window_rel, find_wechat_window, paste_image_and_send, paste_text_and_send,
-    press_escape_key, read_clipboard_text, record_and_send_voice_wav, right_click_window_rel,
-    search_and_open_chat, WindowRect,
+    click_window_rel, find_wechat_window, fit_wechat_window_to_screen, get_display_geometry,
+    paste_image_and_send, paste_text_and_send, press_escape_key, read_clipboard_text,
+    record_and_send_voice_wav, right_click_window_rel, search_and_open_chat,
+    window_needs_auto_fit, WindowRect,
 };
 use anyhow::{bail, Result};
 use async_trait::async_trait;
@@ -104,6 +105,7 @@ struct DriverRuntimeInner {
     copied_card_keys: Mutex<HashSet<String>>,
     differ: Mutex<FrameDiffer>,
     last_full_ocr: Mutex<Option<Instant>>,
+    last_auto_fit: Mutex<Option<Instant>>,
     last_health: RwLock<DriverHealth>,
 }
 
@@ -194,7 +196,7 @@ impl DriverRuntimeInner {
     }
 
     async fn capture_snapshot(&self, force_ocr: bool) -> Result<WeChatSnapshot> {
-        let Some((win, rect)) = find_wechat_window()? else {
+        let Some((win, mut rect)) = find_wechat_window()? else {
             self.update_health(DriverStatus::NotRunning, "", "未检测到运行中的微信窗口");
             return Ok(WeChatSnapshot {
                 state: WeChatState::NotRunning,
@@ -204,6 +206,37 @@ impl DriverRuntimeInner {
                 skipped_idle_ocr: false,
             });
         };
+
+        // Gentle active window self-healing (60s cooldown so it never fights manual dragging):
+        // only triggers when an already-logged-in window is abnormally tiny, oversized, or clipped off-screen.
+        if rect.width >= 520 {
+            let cooldown_ok = self
+                .last_auto_fit
+                .lock()
+                .expect("auto_fit lock")
+                .map_or(true, |t| t.elapsed() >= Duration::from_secs(60));
+            if cooldown_ok {
+                if let Ok((sw, sh)) = get_display_geometry().await {
+                    if window_needs_auto_fit(rect, sw, sh) {
+                        *self.last_auto_fit.lock().expect("auto_fit lock") = Some(Instant::now());
+                        if let Ok(new_rect) = fit_wechat_window_to_screen(win).await {
+                            info!(
+                                old = %format!("{}x{}@({},{})", rect.width, rect.height, rect.x, rect.y),
+                                new = %format!("{}x{}@({},{})", new_rect.width, new_rect.height, new_rect.x, new_rect.y),
+                                screen = %format!("{sw}x{sh}"),
+                                "auto-fitted abnormal/off-screen WeChat window for optimal OCR"
+                            );
+                            self.differ.lock().expect("differ lock").reset();
+                            if let Ok(Some((_, refreshed))) = find_wechat_window() {
+                                rect = refreshed;
+                            } else {
+                                rect = new_rect;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let img = capture_window_bg(win, rect)?;
         let (w, h) = img.dimensions();
@@ -340,7 +373,7 @@ impl DriverRuntimeInner {
         let msg_top = header_bottom;
         let msg_left = (header_left + 60).min(w.saturating_sub(120));
         let msg_w = w.saturating_sub(msg_left + 68).max(160);
-        let input_h = self.geom.input_height_px.min(162).max(145);
+        let input_h = eff_geom.input_height_px.clamp(110, 260);
         let msg_h = h.saturating_sub(msg_top + input_h).max(120);
         let msg_img = img.crop_imm(msg_left, msg_top, msg_w, msg_h);
 
@@ -1071,6 +1104,23 @@ impl DriverRuntimeInner {
 
     /// Actively navigates WeChat to `target` (direct sidebar row click if visible, else Ctrl+F search)
     /// and returns a fresh full snapshot so OwnerZone can inspect ANY chat even without a red dot.
+    async fn fit_window_inner(&self) -> Result<String> {
+        let Some((win, rect)) = find_wechat_window()? else {
+            bail!("未检测到运行中的微信窗口，无法校准");
+        };
+        if rect.width < 520 {
+            bail!("当前为微信登录窗口（{}x{}），请先登录后再校准", rect.width, rect.height);
+        }
+        let (sw, sh) = get_display_geometry().await?;
+        let new_rect = fit_wechat_window_to_screen(win).await?;
+        *self.last_auto_fit.lock().expect("auto_fit lock") = Some(Instant::now());
+        self.differ.lock().expect("differ lock").reset();
+        Ok(format!(
+            "已按当前桌面（{sw}x{sh}）自适应校准微信窗口：{}x{} → {}x{}（位置 {},{}）",
+            rect.width, rect.height, new_rect.width, new_rect.height, new_rect.x, new_rect.y
+        ))
+    }
+
     async fn inspect_target_inner(&self, target: &str) -> Result<WeChatSnapshot> {
         let Some((win, rect)) = find_wechat_window()? else {
             bail!("未检测到运行中的微信窗口，无法巡检会话");
@@ -1265,6 +1315,7 @@ impl WeChatDriver {
             copied_card_keys: Mutex::new(HashSet::new()),
             differ: Mutex::new(FrameDiffer::default()),
             last_full_ocr: Mutex::new(None),
+            last_auto_fit: Mutex::new(None),
             last_health: RwLock::new(DriverHealth {
                 channel_id: "wechat".into(),
                 status: DriverStatus::NotRunning,
@@ -1295,6 +1346,9 @@ impl WeChatDriver {
                     }
                     UiJob::InspectTarget { target, reply } => {
                         let _ = reply.send(inner.inspect_target_inner(&target).await);
+                    }
+                    UiJob::FitWindow { reply } => {
+                        let _ = reply.send(inner.fit_window_inner().await);
                     }
                     UiJob::AtomicSend {
                         target,
@@ -1617,6 +1671,10 @@ impl ChannelDriver for WeChatDriver {
             }
         }
         Ok(events)
+    }
+
+    async fn fit_window(&self) -> Result<String> {
+        self.actor.fit_window().await
     }
 
     async fn poll_events(&self) -> Result<Vec<CanonicalEvent>> {
