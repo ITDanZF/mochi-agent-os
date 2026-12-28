@@ -1,0 +1,24 @@
+#!/bin/sh
+# Idempotently ensures the container-only PulseAudio virtual microphone exists
+# BEFORE Linux WeChat launches, so WeChat never caches an empty mic list.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/config/.XDG}"
+i=0
+while [ "$i" -lt 16 ]; do
+    if [ -S "$XDG_RUNTIME_DIR/pulse/native" ] && pactl info >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.5
+    i=$((i + 1))
+done
+
+if pactl info >/dev/null 2>&1; then
+    pactl list short sinks 2>/dev/null | grep -q "yuzu_voice_sink" || \
+        pactl load-module module-null-sink sink_name=yuzu_voice_sink sink_properties=device.description=YuzuVoiceSink >/dev/null 2>&1
+    pactl list short sources 2>/dev/null | grep -q "alsa_input.pci-0000_00_1f.3.analog-stereo" || \
+        pactl load-module module-virtual-source \
+            source_name=alsa_input.pci-0000_00_1f.3.analog-stereo \
+            master=yuzu_voice_sink.monitor \
+            source_properties='device.description="Built-in_Audio_Analog_Stereo" device.class=sound device.form_factor=microphone device.bus=pci device.bus_path=pci-0000:00:1f.3 device.api=alsa' >/dev/null 2>&1
+    pactl set-default-source alsa_input.pci-0000_00_1f.3.analog-stereo >/dev/null 2>&1 || true
+fi
+exit 0

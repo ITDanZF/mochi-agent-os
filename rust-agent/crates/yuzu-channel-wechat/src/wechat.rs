@@ -1263,10 +1263,10 @@ impl DriverRuntimeInner {
 pub struct WeChatDriver {
     inner: Arc<DriverRuntimeInner>,
     actor: UiActorHandle<WeChatSnapshot, ActionReceipt>,
-    /// Tracks `(turn_anchor, seen_texts_in_turn)` per chat: deduplicates within the same turn,
-    /// and resets cleanly whenever our bot sends a NEW right-side reply so humans can repeat
-    /// messages like "在吗" or re-test the same sentence on a later turn!
-    seeded_baselines: Mutex<HashMap<String, (String, HashSet<String>)>>,
+    /// Tracks `(turn_anchor, seen_text_counts_in_turn)` per chat: counts visible occurrences per
+    /// normalized text so repeating the exact same sentence in the same turn (e.g. re-testing)
+    /// ALWAYS triggers the new occurrence, while resetting cleanly once our bot replies!
+    seeded_baselines: Mutex<HashMap<String, (String, HashMap<String, usize>)>>,
     /// Perceptual dHash history per chat so animated stickers don't re-trigger on frame changes.
     seen_media_dhashes: Mutex<HashMap<String, Vec<u64>>>,
 }
@@ -1438,12 +1438,23 @@ impl WeChatDriver {
         let mut baselines = self.seeded_baselines.lock().expect("baseline lock");
         let mut media_seen = self.seen_media_dhashes.lock().expect("media dhash lock");
         if !baselines.contains_key(&canonical_target) {
-            let mut set = HashSet::new();
+            let mut counts: HashMap<String, usize> = HashMap::new();
             let mut dhashes = Vec::new();
-            for m in &snap.messages {
+            let seed_start = if !is_self_chat {
+                snap.messages
+                    .iter()
+                    .rposition(|m| m.side == "right" && !m.text.trim().is_empty())
+                    .map(|i| i + 1)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            for m in snap.messages.iter().skip(seed_start) {
                 let t = m.text.trim();
-                if !t.is_empty() && m.image_path.is_none() {
-                    set.insert(t.to_string());
+                let eligible = if is_self_chat { true } else { m.side == "left" };
+                if eligible && !t.is_empty() && m.image_path.is_none() {
+                    let key = find_ocr_jitter_key(t, &counts).unwrap_or_else(|| t.to_string());
+                    *counts.entry(key).or_insert(0) += 1;
                 }
                 if let Some(dh) = m.media_dhash {
                     dhashes.push(dh);
@@ -1462,13 +1473,13 @@ impl WeChatDriver {
             if !pending_items.is_empty() {
                 info!(
                     target = %canonical_target,
-                    seeded = set.len(),
+                    seeded = counts.len(),
                     emitted_pending = pending_items.len(),
                     from_unread_badge = from_unread_badge,
                     turn_anchor = %turn_anchor,
                     "recovered pending incoming message(s) on initial scan"
                 );
-                baselines.insert(canonical_target.clone(), (turn_anchor.clone(), set));
+                baselines.insert(canonical_target.clone(), (turn_anchor.clone(), counts));
                 media_seen.insert(canonical_target.clone(), dhashes);
                 let mut blocks = Vec::new();
                 for item in pending_items {
@@ -1490,19 +1501,19 @@ impl WeChatDriver {
                 }];
             }
 
-            info!(target = %canonical_target, count = set.len(), "seeded WeChat driver baseline");
-            baselines.insert(canonical_target.clone(), (turn_anchor, set));
+            info!(target = %canonical_target, count = counts.len(), "seeded WeChat driver baseline");
+            baselines.insert(canonical_target.clone(), (turn_anchor, counts));
             media_seen.insert(canonical_target, dhashes);
             return Vec::new();
         }
 
-        let (prev_anchor, seen) = baselines.get_mut(&canonical_target).unwrap();
+        let (prev_anchor, seen_counts) = baselines.get_mut(&canonical_target).unwrap();
         let seen_dh = media_seen.entry(canonical_target.clone()).or_default();
         // Turn-Anchored Dedup: once our bot sends a NEW right-side reply, the turn anchor advances!
         // Clear per-turn seen text so repeated user phrases ("在吗" / re-test sentences) ALWAYS trigger cleanly.
         if !is_self_chat && !turn_anchor.is_empty() && *prev_anchor != turn_anchor {
             *prev_anchor = turn_anchor.clone();
-            seen.clear();
+            seen_counts.clear();
             seen_dh.clear();
         }
         // Bottom-of-thread invariant: in non-self chats, a genuinely new incoming message
@@ -1517,6 +1528,7 @@ impl WeChatDriver {
             0
         };
         let mut new_items: Vec<&ChatMessage> = Vec::new();
+        let mut frame_counts: HashMap<String, usize> = HashMap::new();
         for m in snap.messages.iter().skip(start_idx) {
             let t = m.text.trim();
             if t.is_empty() || m.side == "center" {
@@ -1537,26 +1549,25 @@ impl WeChatDriver {
                 }
                 new_items.push(m);
             } else {
-                if is_ocr_jitter_duplicate(t, seen) {
-                    seen.insert(t.to_string());
-                    continue;
-                }
-                if seen.insert(t.to_string()) {
+                let key = find_ocr_jitter_key(t, seen_counts)
+                    .or_else(|| find_ocr_jitter_key(t, &frame_counts))
+                    .unwrap_or_else(|| t.to_string());
+                let occ = {
+                    let c = frame_counts.entry(key.clone()).or_insert(0);
+                    *c += 1;
+                    *c
+                };
+                let prev = seen_counts.get(&key).copied().unwrap_or(0);
+                if occ > prev {
+                    seen_counts.insert(key, occ);
                     new_items.push(m);
                 }
             }
         }
 
         // Prevent unbounded baseline growth
-        if seen.len() > 256 {
-            let current: HashSet<String> = snap
-                .messages
-                .iter()
-                .filter(|m| m.image_path.is_none())
-                .map(|m| m.text.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            *seen = current;
+        if seen_counts.len() > 256 {
+            *seen_counts = frame_counts;
         }
 
         if new_items.is_empty() {
@@ -1818,15 +1829,15 @@ fn collect_trailing_unreplied_left(
 
 /// Detects 1-2 character OCR jitter (e.g. dropping a single character when a bubble scrolls)
 /// against previously seen lines of length >= 5, without conflating short distinct replies.
-fn is_ocr_jitter_duplicate(candidate: &str, seen: &HashSet<String>) -> bool {
-    if seen.contains(candidate) {
-        return true;
+fn find_ocr_jitter_key(candidate: &str, seen: &HashMap<String, usize>) -> Option<String> {
+    if seen.contains_key(candidate) {
+        return Some(candidate.to_string());
     }
     let a: Vec<char> = candidate.chars().collect();
     if a.len() < 5 {
-        return false;
+        return None;
     }
-    for prev in seen {
+    for prev in seen.keys() {
         let b: Vec<char> = prev.chars().collect();
         if b.len() < 5 {
             continue;
@@ -1838,10 +1849,10 @@ fn is_ocr_jitter_duplicate(candidate: &str, seen: &HashSet<String>) -> bool {
             continue;
         }
         if levenshtein_chars(&a, &b) <= max_edits {
-            return true;
+            return Some(prev.clone());
         }
     }
-    false
+    None
 }
 
 fn levenshtein_chars(a: &[char], b: &[char]) -> usize {
@@ -2269,14 +2280,17 @@ mod tests {
     }
 
     #[test]
-    fn ocr_jitter_dedup_catches_single_char_drop_without_merging_distinct_messages() {
-        let mut seen = HashSet::new();
-        seen.insert("前面出bug了，你先别急，我先帮你修复".to_string());
-        seen.insert("好的".to_string());
+    fn ocr_jitter_dedup_catches_single_char_drop_and_supports_multiset_repeats() {
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        seen.insert("前面出bug了，你先别急，我先帮你修复".to_string(), 1);
+        seen.insert("好的".to_string(), 1);
 
-        assert!(is_ocr_jitter_duplicate("前面出bug了，你先急，我先帮你修复", &seen));
-        assert!(!is_ocr_jitter_duplicate("好的，那我等你修好", &seen));
-        assert!(!is_ocr_jitter_duplicate("行吧", &seen));
+        assert_eq!(
+            find_ocr_jitter_key("前面出bug了，你先急，我先帮你修复", &seen).as_deref(),
+            Some("前面出bug了，你先别急，我先帮你修复")
+        );
+        assert!(find_ocr_jitter_key("好的，那我等你修好", &seen).is_none());
+        assert!(find_ocr_jitter_key("行吧", &seen).is_none());
     }
 
     #[test]

@@ -2520,17 +2520,51 @@ async fn run_live_skill_reply(
             }
         }
 
+        let tried_voice = voice_wav_path.is_some();
         let intent = ActionIntent::SendReply {
             thread_id: ev.target.name.clone(),
             thread_title: ev.target.name.clone(),
             segments: final_segments.clone(),
-            mentions: plan.mentions,
+            mentions: plan.mentions.clone(),
             attachments: attachments.clone(),
-            ai_tag: Some(ai_tag),
+            ai_tag: Some(ai_tag.clone()),
             voice_wav_path,
             voice_duration_secs,
         };
-        match driver.execute(intent).await {
+        let mut exec_res = driver.execute(intent).await;
+        if let Err(ref e) = exec_res {
+            let err_str = e.to_string();
+            let is_voice_err = tried_voice
+                && (err_str.contains("录音") || err_str.contains("麦克风") || err_str.contains("播音"));
+            if is_voice_err && !owner_bubbles.is_empty() {
+                warn!(
+                    target = %ev.target.name,
+                    error = %err_str,
+                    "WeChat voice bubble recording failed; explicitly falling back to text bubbles as approved"
+                );
+                state.memory.add_trace_event(
+                    &ev.channel_id,
+                    tid,
+                    "warn",
+                    "voice_send",
+                    &ev.target.name,
+                    &format!("微信原生语音发送失败，已按约定显式降级为文字回复：{err_str}"),
+                    &serde_json::json!({"error": err_str, "fallback": "text"}).to_string(),
+                );
+                let fallback_intent = ActionIntent::SendReply {
+                    thread_id: ev.target.name.clone(),
+                    thread_title: ev.target.name.clone(),
+                    segments: owner_bubbles.clone(),
+                    mentions: plan.mentions,
+                    attachments: attachments.clone(),
+                    ai_tag: Some(ai_tag),
+                    voice_wav_path: None,
+                    voice_duration_secs: None,
+                };
+                exec_res = driver.execute(fallback_intent).await;
+            }
+        }
+        match exec_res {
             Ok(receipt) => {
                 mark_all_seen(&state.memory, &ev);
                 let cd_key = format!("{}::{}", ev.channel_id, ev.target.name);

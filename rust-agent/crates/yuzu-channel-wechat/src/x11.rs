@@ -738,10 +738,37 @@ pub async fn ensure_virtual_mic_ready() -> Result<()> {
     bail!("virtual mic is only available inside the Linux sandbox container")
 }
 
+/// Verifies that WeChat actually entered native voice-recording mode after clicking `((•))`
+/// by checking for the bright WeChat-green `#07C160` `↑` send button in the bottom-right strip.
+/// Prevents false-positive sends when WeChat pops up "未检查到麦克风设备".
+pub fn has_wechat_voice_recording_bar(img: &DynamicImage) -> bool {
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w < 120 || h < 80 {
+        return false;
+    }
+    let x0 = w.saturating_sub(72);
+    let x1 = w.saturating_sub(12);
+    let y0 = h.saturating_sub(54);
+    let y1 = h.saturating_sub(12);
+    let mut green_px = 0u32;
+    for y in (y0..y1).step_by(2) {
+        for x in (x0..x1).step_by(2) {
+            let p = rgb.get_pixel(x, y);
+            let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+            if g >= 130 && (g - r) >= 50 && (g - b) >= 25 {
+                green_px += 1;
+            }
+        }
+    }
+    green_px >= 35
+}
+
 /// Records and sends a genuine native WeChat 4.1 voice message bubble by:
 /// 1) Clicking bottom-right `((•))` button to start WeChat's official 16kHz recorder;
-/// 2) Streaming the synthesized WAV into `yuzu_voice_sink` via `paplay`;
-/// 3) Clicking green `↑` to send (or `✕` to discard cleanly on any playback failure).
+/// 2) Verifying the green `↑` recording send button actually appeared (catches missing-mic toast!);
+/// 3) Streaming the synthesized WAV into `yuzu_voice_sink` via `paplay`;
+/// 4) Clicking green `↑` to send (or `✕` to discard cleanly on any playback failure).
 #[cfg(target_os = "linux")]
 pub async fn record_and_send_voice_wav(
     win: u32,
@@ -778,7 +805,15 @@ pub async fn record_and_send_voice_wav(
         .stderr(Stdio::null())
         .status()
         .await;
-    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(480)).await;
+
+    // 1b. Hard visual verification: confirm green `↑` recording send button actually appeared!
+    let frame = capture_window_bg(win, rect)?;
+    if !has_wechat_voice_recording_bar(&frame) {
+        bail!(
+            "微信未能进入录音状态（可能弹出「未检查到麦克风设备」；需在虚拟麦克风就绪后重启微信客户端进程）"
+        );
+    }
 
     // 2. Stream WAV into virtual mic sink with bounded timeout
     let quoted_path = wav_path.display().to_string().replace('\'', "'\\''");
@@ -999,5 +1034,19 @@ mod tests {
             986,
             936
         ));
+    }
+
+    #[test]
+    fn detects_green_voice_recording_send_button_and_rejects_idle_toolbar() {
+        let idle = DynamicImage::ImageRgb8(RgbImage::from_pixel(962, 860, Rgb([30, 30, 30])));
+        assert!(!has_wechat_voice_recording_bar(&idle));
+
+        let mut rec = RgbImage::from_pixel(962, 860, Rgb([30, 30, 30]));
+        for y in 816..844 {
+            for x in 910..944 {
+                rec.put_pixel(x, y, Rgb([7, 193, 96]));
+            }
+        }
+        assert!(has_wechat_voice_recording_bar(&DynamicImage::ImageRgb8(rec)));
     }
 }

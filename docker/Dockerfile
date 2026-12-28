@@ -48,7 +48,12 @@ RUN apt-get update \
     && /lsiopy/bin/pip3 install --no-cache-dir edge-tts miniaudio
 
 COPY docker/yuzu-edge-tts /usr/local/bin/yuzu-edge-tts
-RUN sed -i 's/\r$//' /usr/local/bin/yuzu-edge-tts && chmod 755 /usr/local/bin/yuzu-edge-tts
+COPY docker/yuzu-ensure-virtual-mic /usr/local/bin/yuzu-ensure-virtual-mic
+RUN sed -i 's/\r$//' /usr/local/bin/yuzu-edge-tts /usr/local/bin/yuzu-ensure-virtual-mic \
+    && chmod 755 /usr/local/bin/yuzu-edge-tts /usr/local/bin/yuzu-ensure-virtual-mic \
+    && if [ -f /usr/bin/wechat ] && ! grep -q "yuzu-ensure-virtual-mic" /usr/bin/wechat; then \
+         sed -i '2a /usr/local/bin/yuzu-ensure-virtual-mic || true' /usr/bin/wechat; \
+       fi
 
 # 3. Optional: Pre-install clean official Linux `agy` CLI binary (ZERO credentials baked!)
 RUN if [ "$INSTALL_AGY" = "true" ]; then \
