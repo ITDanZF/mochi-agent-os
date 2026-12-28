@@ -520,6 +520,7 @@ impl ModelAdapter for AgyHeadlessAdapter {
             max_tokens: 32,
             image_paths: Vec::new(),
             history_image_paths: Vec::new(),
+            attachment_paths: Vec::new(),
             enable_tools: false,
         };
         match self.generate(profile, &ping_req).await {
@@ -590,6 +591,28 @@ impl ModelAdapter for AgyHeadlessAdapter {
             for img_p in &existing_history_images {
                 combined_prompt.push_str(&format!("- {img_p}\n"));
                 if let Some(parent) = Path::new(img_p.as_str()).parent() {
+                    let s = parent.display().to_string();
+                    if !add_dirs.contains(&s) {
+                        add_dirs.push(s);
+                    }
+                }
+            }
+        }
+
+        let existing_attachments: Vec<&String> = req
+            .attachment_paths
+            .iter()
+            .filter(|p| {
+                Path::new(p.as_str()).exists()
+                    && !existing_images.contains(&p)
+                    && !existing_history_images.contains(&p)
+            })
+            .collect();
+        if !existing_attachments.is_empty() {
+            combined_prompt.push_str("\n\n[本地只读文档与网页全文摘录（按需查阅）]\n对方发来的文档附件或网页全文已安全隔离归档在以下只读路径。文本摘要已在上方提供；若需要查看完整表格、PDF页面或文章细节，请直接调用读文件工具查看（bubbles 回复中严禁泄露本地文件路径）：\n");
+            for att_p in &existing_attachments {
+                combined_prompt.push_str(&format!("- {att_p}\n"));
+                if let Some(parent) = Path::new(att_p.as_str()).parent() {
                     let s = parent.display().to_string();
                     if !add_dirs.contains(&s) {
                         add_dirs.push(s);

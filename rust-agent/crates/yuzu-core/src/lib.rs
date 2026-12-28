@@ -1,6 +1,7 @@
 pub mod channel;
 pub mod config;
 pub mod context;
+pub mod ingest;
 pub mod persona;
 pub mod routing;
 pub mod trust;

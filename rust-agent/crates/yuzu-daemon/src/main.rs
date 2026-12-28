@@ -37,6 +37,7 @@ struct LaneEvent {
     target: MonitorTarget,
     text: String,
     image_paths: Vec<String>,
+    attachment_paths: Vec<String>,
     senders: Vec<String>,
     explicit_mention: bool,
 }
@@ -93,8 +94,8 @@ fn is_image_only_bubble(text: &str, has_images: bool) -> bool {
     cleaned.chars().count() <= 4
 }
 
-fn is_material_dump_bubble(text: &str, has_images: bool) -> bool {
-    if is_image_only_bubble(text, has_images) {
+fn is_material_dump_bubble(text: &str, has_images: bool, has_attachments: bool) -> bool {
+    if has_attachments || is_image_only_bubble(text, has_images) {
         return true;
     }
     let t = text.trim();
@@ -102,6 +103,7 @@ fn is_material_dump_bubble(text: &str, has_images: bool) -> bool {
         || t.contains("【通知】")
         || t.contains("【紧急通知】")
         || t.contains("@所有人")
+        || !yuzu_core::ingest::extract_urls_from_text(t).is_empty()
 }
 
 fn compute_debounce_window(chat_type: &str, latest_text: &str, material_dump: bool) -> (Duration, Duration) {
@@ -442,7 +444,13 @@ impl LaneDispatcher {
                                         let latest_text = batch.last().map(|e| e.text.as_str()).unwrap_or("");
                                         let latest_material_dump = batch
                                             .last()
-                                            .map(|e| is_material_dump_bubble(&e.text, !e.image_paths.is_empty()))
+                                            .map(|e| {
+                                                is_material_dump_bubble(
+                                                    &e.text,
+                                                    !e.image_paths.is_empty(),
+                                                    !e.attachment_paths.is_empty(),
+                                                )
+                                            })
                                             .unwrap_or(false);
                                         let (quiet_dur, max_cap) = compute_debounce_window(
                                             &batch[0].target.chat_type,
@@ -514,6 +522,11 @@ impl LaneDispatcher {
                                     for img in extra.image_paths {
                                         if !merged.image_paths.contains(&img) {
                                             merged.image_paths.push(img);
+                                        }
+                                    }
+                                    for att in extra.attachment_paths {
+                                        if !merged.attachment_paths.contains(&att) {
+                                            merged.attachment_paths.push(att);
                                         }
                                     }
                                     for s in extra.senders {
@@ -593,7 +606,7 @@ async fn handle_lane_event(
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
     expert_tracker: &Arc<Mutex<ExpertModeTracker>>,
     requeue_tx: &mpsc::UnboundedSender<CanonicalEvent>,
-    ev: LaneEvent,
+    mut ev: LaneEvent,
 ) {
     let cfg = state.config_store.get();
     let trace_id = ev.trace_id.clone();
@@ -616,13 +629,79 @@ async fn handle_lane_event(
         return;
     }
 
+    let urls = yuzu_core::ingest::extract_urls_from_text(&ev.text);
+    if !urls.is_empty() {
+        let offload_dir = state
+            .meme_dir
+            .parent()
+            .map(|p| p.join("inbound_files"))
+            .unwrap_or_else(|| PathBuf::from("/app/data/inbound_files"));
+        for url in urls {
+            match yuzu_core::ingest::fetch_url_safely(&url, &offload_dir).await {
+                Ok(page) if page.blocked_reason.is_none() => {
+                    let title_disp = if page.title.is_empty() { "网页正文" } else { &page.title };
+                    ev.text.push_str(&format!(
+                        "\n\n[第三方网页正文摘录 · {} ({})]\n{}",
+                        title_disp, page.final_url, page.excerpt
+                    ));
+                    if let Some(p) = page.offloaded_path {
+                        let ps = p.display().to_string();
+                        if !ev.attachment_paths.contains(&ps) {
+                            ev.attachment_paths.push(ps);
+                        }
+                    }
+                    state.memory.add_trace_event(
+                        &ev.channel_id,
+                        &trace_id,
+                        "info",
+                        "detect",
+                        &ev.target.name,
+                        &format!("已安全抓取第三方网页正文：{}", title_disp),
+                        &serde_json::json!({"url": page.final_url, "title": page.title}).to_string(),
+                    );
+                }
+                Ok(page) => {
+                    let reason = page.blocked_reason.unwrap_or_default();
+                    ev.text.push_str(&format!("\n\n[第三方链接受限说明 ({url})：{reason}]"));
+                    state.memory.add_trace_event(
+                        &ev.channel_id,
+                        &trace_id,
+                        "warn",
+                        "detect",
+                        &ev.target.name,
+                        &format!("第三方链接受限未抓取全文：{reason}"),
+                        &serde_json::json!({"url": url, "reason": reason}).to_string(),
+                    );
+                }
+                Err(e) => {
+                    ev.text.push_str(&format!("\n\n[第三方链接安全拦截/访问失败 ({url})：{e}]"));
+                    state.memory.add_trace_event(
+                        &ev.channel_id,
+                        &trace_id,
+                        "warn",
+                        "detect",
+                        &ev.target.name,
+                        &format!("第三方链接安全拦截或访问失败：{e}"),
+                        &serde_json::json!({"url": url, "error": e.to_string()}).to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut stored_media = ev.image_paths.clone();
+    for att in &ev.attachment_paths {
+        if !stored_media.contains(att) {
+            stored_media.push(att.clone());
+        }
+    }
     let _ = state.memory.record_message_with_media(
         &ev.channel_id,
         &ev.target.name,
         "in",
         &ev.target.name,
         &ev.text,
-        &ev.image_paths,
+        &stored_media,
     );
 
     state.memory.add_trace_event(
@@ -1389,6 +1468,7 @@ async fn run_live_skill_reply(
         },
         image_paths: ev.image_paths.clone(),
         history_image_paths: history_images.clone(),
+        attachment_paths: ev.attachment_paths.clone(),
         enable_tools: is_expert_run,
     };
     let resp = match state.model_manager.invoke(req).await {
@@ -1537,6 +1617,7 @@ async fn run_live_skill_reply(
                 max_tokens: snap.profile.max_tokens.max(1200),
                 image_paths: ev.image_paths.clone(),
                 history_image_paths: exp_history_images,
+                attachment_paths: ev.attachment_paths.clone(),
                 enable_tools: true,
             };
             let mut exp_turn = turn.clone();
@@ -1646,6 +1727,7 @@ async fn run_live_skill_reply(
             max_tokens: snap.profile.max_tokens,
             image_paths: ev.image_paths.clone(),
             history_image_paths: esc_history_images,
+            attachment_paths: ev.attachment_paths.clone(),
             enable_tools: is_expert_run,
         };
         if let Ok(esc_resp) = state.model_manager.invoke(esc_req).await {
@@ -2350,9 +2432,10 @@ async fn route_canonical_event(
     };
 
     let image_paths = ev.image_paths();
+    let attachment_paths = ev.file_paths();
     let text_clean = ev.combined_text();
     let text_clean = text_clean.trim();
-    if text_clean.is_empty() && image_paths.is_empty() {
+    if text_clean.is_empty() && image_paths.is_empty() && attachment_paths.is_empty() {
         return;
     }
 
@@ -2475,6 +2558,7 @@ async fn route_canonical_event(
             target: target.clone(),
             text: text_clean.to_string(),
             image_paths,
+            attachment_paths,
             senders: if ev.sender_name.is_empty() {
                 Vec::new()
             } else {
@@ -2672,8 +2756,10 @@ mod tests {
         assert_eq!(cap_img_dm, Duration::from_secs(22));
         assert!(is_image_only_bubble("[图片] [对方发来一张表情包/图片]", true));
         assert!(!is_image_only_bubble("你帮我看看这是什么意思", true));
-        assert!(is_material_dump_bubble("【紧急通知】接区委组织部通知，现需开展摸排", false));
-        assert!(!is_material_dump_bubble("今晚吃啥", false));
+        assert!(is_material_dump_bubble("【紧急通知】接区委组织部通知，现需开展摸排", false, false));
+        assert!(is_material_dump_bubble("帮我看下 https://example.com/notice", false, false));
+        assert!(is_material_dump_bubble("看附件", false, true));
+        assert!(!is_material_dump_bubble("今晚吃啥", false, false));
     }
 
     #[test]

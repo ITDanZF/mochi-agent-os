@@ -778,10 +778,43 @@ async fn api_sandbox_chat(
     } else {
         cfg.default_ai_tag.clone()
     };
+    let mut sandbox_text = payload.text.clone();
+    let mut sandbox_attachments: Vec<String> = Vec::new();
+    let offload_dir = st
+        .meme_dir
+        .parent()
+        .map(|p| p.join("inbound_files"))
+        .unwrap_or_else(|| std::env::temp_dir().join("yuzu_inbound_files"));
+    for url in yuzu_core::ingest::extract_urls_from_text(&payload.text) {
+        match yuzu_core::ingest::fetch_url_safely(&url, &offload_dir).await {
+            Ok(page) if page.blocked_reason.is_none() => {
+                sandbox_text.push_str(&format!(
+                    "\n\n[第三方网页正文摘录 · {} ({})]\n{}",
+                    if page.title.is_empty() { "无标题" } else { &page.title },
+                    page.final_url,
+                    page.excerpt
+                ));
+                if let Some(p) = page.offloaded_path {
+                    sandbox_attachments.push(p.display().to_string());
+                }
+            }
+            Ok(page) => {
+                sandbox_text.push_str(&format!(
+                    "\n\n[第三方链接受限说明 ({})：{}]",
+                    url,
+                    page.blocked_reason.unwrap_or_default()
+                ));
+            }
+            Err(e) => {
+                sandbox_text.push_str(&format!("\n\n[第三方链接安全拦截/访问失败 ({})：{e}]", url));
+            }
+        }
+    }
+
     let turn = IncomingTurn {
         target_name: payload.target_name.clone(),
         chat_type: payload.chat_type.clone(),
-        text: payload.text.clone(),
+        text: sandbox_text.clone(),
         senders: payload.senders.clone(),
         has_image: false,
         is_high_priority: false,
@@ -820,7 +853,7 @@ async fn api_sandbox_chat(
         &recent,
         &UntrustedData::new(
             format!("{}:{}:{}", payload.channel_id, payload.chat_type, payload.target_name),
-            &payload.text,
+            &sandbox_text,
         ),
         snap.capabilities.supports_vision,
         tier,
@@ -845,6 +878,7 @@ async fn api_sandbox_chat(
         },
         image_paths: Vec::new(),
         history_image_paths: history_images.clone(),
+        attachment_paths: sandbox_attachments.clone(),
         enable_tools: is_expert_skill,
     };
 
@@ -919,6 +953,7 @@ async fn api_sandbox_chat(
             max_tokens: snap.profile.max_tokens,
             image_paths: Vec::new(),
             history_image_paths: esc_history_images,
+            attachment_paths: sandbox_attachments,
             enable_tools: is_expert_skill,
         };
         if let Ok(esc_resp) = st.model_manager.invoke(esc_req).await {

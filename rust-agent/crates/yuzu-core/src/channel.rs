@@ -63,6 +63,13 @@ pub struct ChannelCapabilities {
 pub enum ContentBlock {
     Text { text: String },
     Image { local_path: PathBuf, caption: Option<String> },
+    File {
+        local_path: PathBuf,
+        file_name: String,
+        ext: String,
+        #[serde(default)]
+        excerpt: String,
+    },
     AudioTranscript { text: String },
     Link { title: String, url: String },
     SystemNotice { text: String },
@@ -99,6 +106,13 @@ impl CanonicalEvent {
                     parts.push(format!("[图片] {}", c.trim()))
                 }
                 ContentBlock::Image { .. } => parts.push("[图片]".to_string()),
+                ContentBlock::File { file_name, ext, excerpt, .. } => {
+                    if excerpt.trim().is_empty() {
+                        parts.push(format!("[文件: {file_name} (.{ext})]"))
+                    } else {
+                        parts.push(format!("[文件: {file_name} (.{ext})]\n{}", excerpt.trim()))
+                    }
+                }
                 ContentBlock::SystemNotice { text } if !text.trim().is_empty() => {
                     parts.push(format!("[系统] {}", text.trim()))
                 }
@@ -113,6 +127,16 @@ impl CanonicalEvent {
             .iter()
             .filter_map(|b| match b {
                 ContentBlock::Image { local_path, .. } => Some(local_path.display().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn file_paths(&self) -> Vec<String> {
+        self.blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::File { local_path, .. } => Some(local_path.display().to_string()),
                 _ => None,
             })
             .collect()

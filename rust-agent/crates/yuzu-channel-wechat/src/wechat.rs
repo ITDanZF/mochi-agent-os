@@ -59,6 +59,12 @@ pub struct ChatMessage {
     pub image_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_dhash: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_ext: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,10 +80,13 @@ struct DriverRuntimeInner {
     ocr: Arc<dyn OcrEngine>,
     geom: UiGeometryConfig,
     inbound_media_dir: PathBuf,
+    inbound_files_dir: PathBuf,
     whitelist: RwLock<HashSet<String>>,
     owner_channels: RwLock<HashSet<String>>,
     visible_sidebar: RwLock<Vec<(VisibleThreadSummary, i32, i32)>>,
     last_sidebar_previews: Mutex<HashMap<String, String>>,
+    known_wechat_files: Mutex<HashSet<PathBuf>>,
+    clicked_undownloaded_cards: Mutex<HashSet<String>>,
     differ: Mutex<FrameDiffer>,
     last_full_ocr: Mutex<Option<Instant>>,
     last_health: RwLock<DriverHealth>,
@@ -375,6 +384,9 @@ impl DriverRuntimeInner {
                 top: line.top,
                 image_path: None,
                 media_dhash: None,
+                file_path: None,
+                file_name: None,
+                file_ext: None,
             });
         }
 
@@ -420,6 +432,9 @@ impl DriverRuntimeInner {
                         top: media.rect.1 as f32,
                         image_path: None,
                         media_dhash: Some(media.dhash),
+                        file_path: None,
+                        file_name: None,
+                        file_ext: None,
                     });
                 } else if media.side == "left" {
                     let (mx, my, mw, mh) = media.rect;
@@ -479,10 +494,82 @@ impl DriverRuntimeInner {
                         top: my as f32,
                         image_path: Some(fpath.display().to_string()),
                         media_dhash: Some(media.dhash),
+                        file_path: None,
+                        file_name: None,
+                        file_ext: None,
                     });
                 }
             }
             messages.sort_by(|a, b| a.top.partial_cmp(&b.top).unwrap_or(std::cmp::Ordering::Equal));
+        }
+
+        if self.match_whitelist_canonical(&title).is_some() {
+            let mut new_files = self.collect_new_wechat_files();
+            if new_files.is_empty() {
+                if let Some((click_top, card_key)) = find_undownloaded_file_card(&messages) {
+                    let should_click = self
+                        .clicked_undownloaded_cards
+                        .lock()
+                        .expect("clicked_cards lock")
+                        .insert(card_key);
+                    if should_click {
+                        let click_x = (msg_left + 120).min(w.saturating_sub(20)) as i32;
+                        let click_y = (msg_top + click_top.max(8.0) as u32).min(h.saturating_sub(20)) as i32;
+                        info!(target = %title, x = click_x, y = click_y, "clicking undownloaded WeChat file card to trigger download");
+                        let _ = click_window_rel(win, rect, click_x, click_y).await;
+                        for _ in 0..7 {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            new_files = self.collect_new_wechat_files();
+                            if !new_files.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let base_top = messages.last().map(|m| m.top + 40.0).unwrap_or(100.0);
+            for (idx, src_file) in new_files.into_iter().take(2).enumerate() {
+                match yuzu_core::ingest::quarantine_and_extract_file(&src_file, &self.inbound_files_dir).await {
+                    Ok(ingested) => {
+                        info!(
+                            target = %title,
+                            file = %ingested.file_name,
+                            ext = %ingested.ext,
+                            bytes = ingested.size_bytes,
+                            "quarantined and extracted inbound WeChat file"
+                        );
+                        messages.push(ChatMessage {
+                            side: "left".into(),
+                            text: ingested.excerpt,
+                            score: 1.0,
+                            top: base_top + (idx as f32) * 10.0,
+                            image_path: None,
+                            media_dhash: None,
+                            file_path: Some(ingested.readable_path.display().to_string()),
+                            file_name: Some(ingested.file_name),
+                            file_ext: Some(ingested.ext),
+                        });
+                    }
+                    Err(e) => {
+                        let fname = src_file
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("未知文件");
+                        warn!(target = %title, file = %fname, error = %e, "blocked or failed ingesting WeChat file");
+                        messages.push(ChatMessage {
+                            side: "left".into(),
+                            text: format!("[受限文件提示] 对方发来文件「{fname}」：{e}"),
+                            score: 1.0,
+                            top: base_top + (idx as f32) * 10.0,
+                            image_path: None,
+                            media_dhash: None,
+                            file_path: None,
+                            file_name: None,
+                            file_ext: None,
+                        });
+                    }
+                }
+            }
         }
 
         *self.last_full_ocr.lock().expect("ocr ts lock") = Some(Instant::now());
@@ -735,14 +822,33 @@ impl WeChatDriver {
         }
         let owners: HashSet<String> = owner_channels.into_iter().collect();
 
+        let mut known_files = HashSet::new();
+        for dir in discover_wechat_file_dirs() {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        known_files.insert(p);
+                    }
+                }
+            }
+        }
+        let inbound_files_dir = inbound_media_dir
+            .parent()
+            .map(|p| p.join("inbound_files"))
+            .unwrap_or_else(|| PathBuf::from("/app/data/inbound_files"));
+
         let inner = Arc::new(DriverRuntimeInner {
             ocr,
             geom,
             inbound_media_dir,
+            inbound_files_dir,
             whitelist: RwLock::new(wl),
             owner_channels: RwLock::new(owners),
             visible_sidebar: RwLock::new(Vec::new()),
             last_sidebar_previews: Mutex::new(HashMap::new()),
+            known_wechat_files: Mutex::new(known_files),
+            clicked_undownloaded_cards: Mutex::new(HashSet::new()),
             differ: Mutex::new(FrameDiffer::default()),
             last_full_ocr: Mutex::new(None),
             last_health: RwLock::new(DriverHealth {
@@ -886,15 +992,7 @@ impl WeChatDriver {
                 media_seen.insert(canonical_target.clone(), dhashes);
                 let mut blocks = Vec::new();
                 for item in pending_items {
-                    let t = item.text.trim();
-                    if let Some(p) = item.image_path {
-                        blocks.push(ContentBlock::Image {
-                            local_path: PathBuf::from(p),
-                            caption: (!t.is_empty()).then(|| t.to_string()),
-                        });
-                    } else if !t.is_empty() {
-                        blocks.push(ContentBlock::Text { text: t.to_string() });
-                    }
+                    push_chat_message_block(&mut blocks, &item);
                 }
                 return vec![CanonicalEvent {
                     event_id: format!("wx-{}", Local::now().timestamp_millis()),
@@ -988,15 +1086,7 @@ impl WeChatDriver {
         let is_self_batch = new_items.iter().all(|m| m.side == "right");
         let mut blocks = Vec::new();
         for m in new_items {
-            let t = m.text.trim();
-            if let Some(ref p) = m.image_path {
-                blocks.push(ContentBlock::Image {
-                    local_path: PathBuf::from(p),
-                    caption: (!t.is_empty()).then(|| t.to_string()),
-                });
-            } else if !t.is_empty() {
-                blocks.push(ContentBlock::Text { text: t.to_string() });
-            }
+            push_chat_message_block(&mut blocks, m);
         }
 
         vec![CanonicalEvent {
@@ -1079,15 +1169,7 @@ impl ChannelDriver for WeChatDriver {
                     .unwrap_or_else(|| target.to_string());
                 let mut blocks = Vec::new();
                 for item in pending {
-                    let t = item.text.trim();
-                    if let Some(p) = item.image_path {
-                        blocks.push(ContentBlock::Image {
-                            local_path: PathBuf::from(p),
-                            caption: (!t.is_empty()).then(|| t.to_string()),
-                        });
-                    } else if !t.is_empty() {
-                        blocks.push(ContentBlock::Text { text: t.to_string() });
-                    }
+                    push_chat_message_block(&mut blocks, &item);
                 }
                 if !blocks.is_empty() {
                     events.push(CanonicalEvent {
@@ -1285,6 +1367,115 @@ fn levenshtein_chars(a: &[char], b: &[char]) -> usize {
     prev[b.len()]
 }
 
+fn push_chat_message_block(blocks: &mut Vec<ContentBlock>, item: &ChatMessage) {
+    let t = item.text.trim();
+    if let Some(ref fp) = item.file_path {
+        blocks.push(ContentBlock::File {
+            local_path: PathBuf::from(fp),
+            file_name: item.file_name.clone().unwrap_or_else(|| "document".into()),
+            ext: item.file_ext.clone().unwrap_or_default(),
+            excerpt: t.to_string(),
+        });
+    } else if let Some(ref p) = item.image_path {
+        blocks.push(ContentBlock::Image {
+            local_path: PathBuf::from(p),
+            caption: (!t.is_empty()).then(|| t.to_string()),
+        });
+    } else if !t.is_empty() {
+        blocks.push(ContentBlock::Text { text: t.to_string() });
+    }
+}
+
+fn discover_wechat_file_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(custom) = std::env::var("YUZU_WECHAT_FILE_DIR") {
+        let p = PathBuf::from(custom.trim());
+        if p.is_dir() {
+            dirs.push(p);
+        }
+    }
+    let ym = Local::now().format("%Y-%m").to_string();
+    let root = Path::new("/config/xwechat_files");
+    if let Ok(accounts) = std::fs::read_dir(root) {
+        for acc in accounts.flatten() {
+            let file_root = acc.path().join("msg").join("file");
+            if !file_root.is_dir() {
+                continue;
+            }
+            let cur_month = file_root.join(&ym);
+            if cur_month.is_dir() {
+                dirs.push(cur_month);
+            }
+            dirs.push(file_root);
+        }
+    }
+    dirs
+}
+
+impl DriverRuntimeInner {
+    fn collect_new_wechat_files(&self) -> Vec<PathBuf> {
+        let mut known = self.known_wechat_files.lock().expect("known_files lock");
+        let now = std::time::SystemTime::now();
+        let mut found = Vec::new();
+        for dir in discover_wechat_file_dirs() {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() || known.contains(&p) {
+                    continue;
+                }
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".crdownload") || name.ends_with(".downloading") {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else { continue };
+                if meta.len() == 0 {
+                    continue;
+                }
+                if let Ok(mtime) = meta.modified() {
+                    let age = now.duration_since(mtime).unwrap_or_default();
+                    if age <= Duration::from_secs(120) {
+                        known.insert(p.clone());
+                        found.push(p);
+                    } else {
+                        known.insert(p);
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
+fn find_undownloaded_file_card(messages: &[ChatMessage]) -> Option<(f32, String)> {
+    const EXTS: &[&str] = &[".pdf", ".xlsx", ".docx", ".pptx", ".csv", ".txt", ".md"];
+    let last_right_idx = messages
+        .iter()
+        .rposition(|m| m.side == "right" && !m.text.trim().is_empty())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let tail = &messages[last_right_idx..];
+    for (idx, m) in tail.iter().enumerate() {
+        if m.side != "left" {
+            continue;
+        }
+        let low = m.text.to_lowercase();
+        if EXTS.iter().any(|e| low.contains(e)) {
+            let nearby_undownloaded = tail
+                .iter()
+                .skip(idx)
+                .take(3)
+                .any(|n| n.text.contains("未下载") || n.text.contains("MB") || n.text.contains("KB"));
+            if nearby_undownloaded {
+                return Some((m.top, format!("{}::{:.0}", m.text.trim(), m.top / 20.0)));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1297,6 +1488,9 @@ mod tests {
             top: 0.0,
             image_path: None,
             media_dhash: None,
+            file_path: None,
+            file_name: None,
+            file_ext: None,
         }
     }
 

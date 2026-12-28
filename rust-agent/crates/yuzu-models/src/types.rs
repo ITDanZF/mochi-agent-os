@@ -40,6 +40,7 @@ pub struct ModelRequest {
     pub image_paths: Vec<String>,
     /// Existing local image paths referenced in the conversation's recent history window.
     pub history_image_paths: Vec<String>,
+    pub attachment_paths: Vec<String>,
     /// When true (e.g. Expert Advisor mode), enables tool-assisted research/web lookup in `agy`.
     pub enable_tools: bool,
 }
