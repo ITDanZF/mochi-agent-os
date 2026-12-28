@@ -755,6 +755,44 @@ mod tests {
         assert!(!body.contains("底部广告"));
     }
 
+    #[test]
+    fn captcha_and_login_wall_detector_blocks_without_bypass() {
+        assert!(detect_web_gate_or_captcha("微信公众平台", "当前环境异常，请完成验证后继续访问").is_some());
+        assert!(detect_web_gate_or_captcha("提示", "请在微信客户端打开链接").is_some());
+        assert!(detect_web_gate_or_captcha("Just a moment...", "Verify you are human").is_some());
+        assert!(detect_web_gate_or_captcha("医保缴费通知", "2026年度城乡居民医保缴费标准为400元。").is_none());
+    }
+
+    #[test]
+    fn extracts_urls_from_canonical_link_block_stripping_trailing_paren() {
+        let combined = "[链接] 2026年度通知 (https://mp.weixin.qq.com/s/abc123_XYZ)";
+        assert_eq!(
+            extract_urls_from_text(combined),
+            vec!["https://mp.weixin.qq.com/s/abc123_XYZ".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_url_safely_rejects_ssrf_and_non_http_schemes() {
+        let tmp = std::env::temp_dir();
+        for blocked in [
+            "http://127.0.0.1:18765/api/health",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.1/internal",
+            "http://localhost/admin",
+            "file:///etc/passwd",
+        ] {
+            let err = fetch_url_safely(blocked, &tmp)
+                .await
+                .expect_err(&format!("expected SSRF/scheme block for {blocked}"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("安全拦截"),
+                "unexpected error message for {blocked}: {msg}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn file_quarantine_enforces_extension_allowlist_and_extracts_text() {
         let dir = std::env::temp_dir().join(format!("yuzu_ingest_{}", uuid::Uuid::new_v4()));

@@ -2079,6 +2079,79 @@ mod tests {
     }
 
     #[test]
+    fn push_chat_message_block_routes_voice_link_file_and_image_blocks() {
+        let mut voice = msg("left", "帮我查一下明天的天气");
+        voice.is_voice_transcript = true;
+
+        let mut link = msg("left", "政策全文");
+        link.link_url = Some("https://mp.weixin.qq.com/s/test123".into());
+        link.link_title = Some("政策全文".into());
+
+        let mut file = msg("left", "姓名,学历\n张三,本科");
+        file.file_path = Some("/tmp/roster.csv".into());
+        file.file_name = Some("roster.csv".into());
+        file.file_ext = Some("csv".into());
+
+        let mut blocks = Vec::new();
+        push_chat_message_block(&mut blocks, &voice);
+        push_chat_message_block(&mut blocks, &link);
+        push_chat_message_block(&mut blocks, &file);
+
+        let ev = CanonicalEvent {
+            event_id: "test-1".into(),
+            channel_id: "wechat".into(),
+            account_id: "default".into(),
+            thread_id: "tester".into(),
+            thread_title: "tester".into(),
+            thread_kind: ThreadKind::Direct,
+            sender_handle: "tester".into(),
+            sender_name: "tester".into(),
+            is_self: false,
+            blocks,
+            turn_anchor: "t_1".into(),
+            occurred_at: "2026-12-28 16:50:00".into(),
+        };
+        let combined = ev.combined_text();
+        assert!(combined.contains("[语音转文字] 帮我查一下明天的天气"));
+        assert!(combined.contains("[链接] 政策全文 (https://mp.weixin.qq.com/s/test123)"));
+        assert!(combined.contains("[文件: roster.csv (.csv)]"));
+        assert_eq!(ev.file_paths(), vec!["/tmp/roster.csv".to_string()]);
+        assert_eq!(
+            yuzu_core::ingest::extract_urls_from_text(&combined),
+            vec!["https://mp.weixin.qq.com/s/test123".to_string()]
+        );
+    }
+
+    #[test]
+    fn finds_undownloaded_file_card_only_after_last_reply_and_cleans_preview_titles() {
+        assert_eq!(clean_card_title_from_preview("[链接] 医保缴费指南"), "医保缴费指南");
+        assert_eq!(clean_card_title_from_preview("[小程序] 粤省事"), "粤省事");
+
+        let mut old_card = msg("left", "旧表格.xlsx");
+        old_card.top = 20.0;
+        let mut old_status = msg("left", "未下载");
+        old_status.top = 40.0;
+        let mut reply = msg("right", "已收到");
+        reply.top = 80.0;
+        let mut new_card = msg("left", "新通知.pdf");
+        new_card.top = 140.0;
+        let mut new_status = msg("left", "1.2MB 未下载");
+        new_status.top = 160.0;
+
+        // Ignores old card before reply; detects new allowed PDF card after reply
+        let found = find_undownloaded_file_card(&[old_card.clone(), old_status.clone(), reply.clone(), new_card, new_status]);
+        assert!(found.is_some());
+        assert!((found.unwrap().0 - 140.0).abs() < 0.1);
+
+        // Rejects disallowed executable card
+        let mut bad_card = msg("left", "payload.exe");
+        bad_card.top = 140.0;
+        let mut bad_status = msg("left", "未下载");
+        bad_status.top = 160.0;
+        assert!(find_undownloaded_file_card(&[reply, bad_card, bad_status]).is_none());
+    }
+
+    #[test]
     fn ocr_jitter_dedup_catches_single_char_drop_without_merging_distinct_messages() {
         let mut seen = HashSet::new();
         seen.insert("前面出bug了，你先别急，我先帮你修复".to_string());
