@@ -207,12 +207,8 @@ impl ModelRuntimeManager {
         if !snap.capabilities.supports_vision {
             req.image_paths.clear();
         }
-        req.timeout_secs = match req.tier {
-            RouteTier::Low => snap.profile.fast_timeout.max(18.0),
-            RouteTier::Medium => snap.profile.fast_timeout.max(26.0),
-            RouteTier::High => snap.profile.smart_timeout.max(40.0),
-            RouteTier::XHigh => (snap.profile.smart_timeout * 1.6).max(65.0),
-        };
+        let has_vision = !req.image_paths.is_empty();
+        req.timeout_secs = compute_request_timeout(&snap.profile, req.tier, has_vision);
 
         adapter.generate(&snap.profile, &req).await
     }
@@ -270,9 +266,37 @@ impl ModelRuntimeManager {
     }
 }
 
+/// Computes per-request timeout budget, granting dedicated extra headroom for multimodal
+/// vision requests (which require tool-assisted image reading + dense OCR/visual reasoning)
+/// without slowing down pure-text conversational turns.
+pub fn compute_request_timeout(profile: &ModelProfile, tier: RouteTier, has_vision: bool) -> f64 {
+    if has_vision {
+        match tier {
+            RouteTier::Low | RouteTier::Medium => profile.smart_timeout.max(58.0),
+            RouteTier::High => profile.smart_timeout.max(68.0),
+            RouteTier::XHigh => (profile.smart_timeout * 1.6).max(85.0),
+        }
+    } else {
+        match tier {
+            RouteTier::Low => profile.fast_timeout.max(18.0),
+            RouteTier::Medium => profile.fast_timeout.max(26.0),
+            RouteTier::High => profile.smart_timeout.max(40.0),
+            RouteTier::XHigh => (profile.smart_timeout * 1.6).max(65.0),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vision_requests_get_extended_timeout_budget() {
+        let profile = yuzu_core::default_profile_for("agy");
+        assert!(compute_request_timeout(&profile, RouteTier::Medium, false) <= 30.0);
+        assert!(compute_request_timeout(&profile, RouteTier::Medium, true) >= 58.0);
+        assert!(compute_request_timeout(&profile, RouteTier::High, true) >= 68.0);
+    }
 
     #[tokio::test]
     async fn atomic_hot_switch_and_verify_guard() {

@@ -13,8 +13,8 @@ use crate::inbox::{
 };
 use crate::ocr::{OcrEngine, OcrLine, TesseractOcrEngine};
 use crate::x11::{
-    capture_window_bg, click_window_rel, find_wechat_window, paste_image_and_send,
-    paste_text_and_send, search_and_open_chat, WindowRect,
+    capture_wechat_image_viewer_hd, capture_window_bg, click_window_rel, find_wechat_window,
+    paste_image_and_send, paste_text_and_send, search_and_open_chat, WindowRect,
 };
 use anyhow::{bail, Result};
 use async_trait::async_trait;
@@ -337,6 +337,18 @@ impl DriverRuntimeInner {
             if line_h < 7.0 || line_h > 46.0 {
                 continue;
             }
+            // Drop any residual OCR fragment whose box overlaps a detected media/photo object
+            let overlaps_media = mask_stats.media_objects.iter().any(|m| {
+                let (mx, my, mw, mh) = m.rect;
+                let mx0 = (mx as f32) - 6.0;
+                let my0 = (my as f32) - 6.0;
+                let mx1 = (mx + mw) as f32 + 6.0;
+                let my1 = (my + mh) as f32 + 6.0;
+                line.right >= mx0 && line.left <= mx1 && line.bottom >= my0 && line.top <= my1
+            });
+            if overlaps_media {
+                continue;
+            }
             let has_cjk = line
                 .text
                 .chars()
@@ -393,6 +405,7 @@ impl DriverRuntimeInner {
             }
 
             let _ = std::fs::create_dir_all(&self.inbound_media_dir);
+            let is_whitelisted_chat = self.match_whitelist_canonical(&title).is_some();
             let last_left_media_idx = mask_stats
                 .media_objects
                 .iter()
@@ -414,7 +427,35 @@ impl DriverRuntimeInner {
                     let fname = format!("wx_media_{:016x}.png", media.dhash);
                     let fpath = self.inbound_media_dir.join(&fname);
                     if !fpath.exists() {
-                        let _ = crop.to_rgb8().save_with_format(&fpath, image::ImageFormat::Png);
+                        let is_sticker_preview = sidebar_media_hint.contains("动画表情")
+                            || sidebar_media_hint.contains("[表情]");
+                        let looks_like_photo = !is_sticker_preview
+                            && (sidebar_media_hint.contains("图片")
+                                || mh >= 150
+                                || mw >= 165
+                                || mh * 100 >= mw * 138
+                                || mw * 100 >= mh * 138);
+                        let mut final_img = crop;
+                        if is_whitelisted_chat && Some(idx) == last_left_media_idx && looks_like_photo {
+                            let click_x = (msg_left + mx + mw / 2) as i32;
+                            let click_y = (msg_top + my + mh / 2) as i32;
+                            match capture_wechat_image_viewer_hd(win, rect, click_x, click_y).await {
+                                Ok(Some(hd)) if hd.width() * hd.height() > mw * mh => {
+                                    info!(
+                                        thumb = %format!("{mw}x{mh}"),
+                                        hd = %format!("{}x{}", hd.width(), hd.height()),
+                                        target = %title,
+                                        "upgraded inbound photo via WeChat HD image viewer"
+                                    );
+                                    final_img = hd;
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    warn!(error = %e, "HD image viewer capture skipped; using bubble crop");
+                                }
+                            }
+                        }
+                        let _ = final_img.to_rgb8().save_with_format(&fpath, image::ImageFormat::Png);
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::PermissionsExt;

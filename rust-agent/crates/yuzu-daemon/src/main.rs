@@ -74,9 +74,35 @@ fn looks_incomplete_thought(text: &str) -> bool {
     char_len <= 14 && !ends_terminal
 }
 
+/// Returns `true` when the latest incoming bubble is a pure image/screenshot without accompanying
+/// human explanation text (humans often follow up 4~10s later with a question about the image).
+fn is_image_only_bubble(text: &str, has_images: bool) -> bool {
+    if !has_images {
+        return false;
+    }
+    let stripped = text
+        .replace("[对方发来一张表情包/图片]", "")
+        .replace("[图片]", "")
+        .replace("[动画表情]", "");
+    let cleaned = stripped
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("[对方发来表情包/图片"))
+        .collect::<Vec<_>>()
+        .join("");
+    cleaned.chars().count() <= 4
+}
+
 /// Computes adaptive quiet debounce window & hard max wait cap so humans can finish
-/// sending multi-bubble thoughts before the agent replies.
-fn compute_debounce_window(chat_type: &str, latest_text: &str) -> (Duration, Duration) {
+/// sending multi-bubble thoughts (or "image first, question second") before the agent replies.
+fn compute_debounce_window(chat_type: &str, latest_text: &str, image_only: bool) -> (Duration, Duration) {
+    if image_only {
+        return if chat_type == "group" {
+            (Duration::from_secs(8), Duration::from_secs(18))
+        } else {
+            (Duration::from_secs(6), Duration::from_secs(14))
+        };
+    }
     let incomplete = looks_incomplete_thought(latest_text);
     if chat_type == "group" {
         let quiet = if incomplete {
@@ -92,6 +118,105 @@ fn compute_debounce_window(chat_type: &str, latest_text: &str) -> (Duration, Dur
             Duration::from_millis(2500)
         };
         (quiet, Duration::from_secs(10))
+    }
+}
+
+/// Per-session short-term media cache (TTL = 120s) so when a user sends a screenshot first
+/// and follows up seconds later with a text question (or after a transient image timeout),
+/// the agent seamlessly stitches the recent image into the follow-up turn.
+#[derive(Default)]
+struct RecentMediaCache {
+    entries: HashMap<String, (Instant, Vec<String>, bool)>,
+}
+
+impl RecentMediaCache {
+    const TTL: Duration = Duration::from_secs(120);
+
+    fn text_refers_to_recent_image(text: &str) -> bool {
+        const CUES: &[&str] = &[
+            "图", "截图", "这张", "上面", "帮我看", "看看", "什么意思", "啥意思",
+            "看不清", "看不懂", "写着", "写的", "说啥", "说的啥", "内容", "照片",
+            "表情", "通知", "消息", "解释", "翻译", "总结", "分析",
+        ];
+        CUES.iter().any(|c| text.contains(c))
+    }
+
+    fn record(&mut self, key: &str, paths: &[String]) {
+        let valid: Vec<String> = paths
+            .iter()
+            .filter(|p| std::path::Path::new(p.as_str()).exists())
+            .cloned()
+            .collect();
+        if !valid.is_empty() {
+            self.entries.insert(key.to_string(), (Instant::now(), valid, false));
+        }
+    }
+
+    fn mark_failed(&mut self, key: &str) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.2 = true;
+        }
+    }
+
+    fn clear_failed(&mut self, key: &str) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.2 = false;
+        }
+    }
+
+    fn attach_if_relevant(&mut self, key: &str, text: &str) -> Option<(Vec<String>, &'static str)> {
+        let now = Instant::now();
+        let entry = self.entries.get_mut(key)?;
+        if now.duration_since(entry.0) > Self::TTL {
+            self.entries.remove(key);
+            return None;
+        }
+        entry.1.retain(|p| std::path::Path::new(p.as_str()).exists());
+        if entry.1.is_empty() {
+            self.entries.remove(key);
+            return None;
+        }
+        if entry.2 {
+            entry.2 = false;
+            return Some((entry.1.clone(), "上一轮带图生成失败，已自动补挂近 120s 内的图片"));
+        }
+        if Self::text_refers_to_recent_image(text) {
+            return Some((entry.1.clone(), "检测到图文追问，已自动关联近 120s 内收到的图片"));
+        }
+        None
+    }
+}
+
+/// Formats actionable, root-cause-specific diagnostics for OwnerZone generation failures.
+fn format_owner_generation_error(err: &str) -> String {
+    let low = err.to_lowercase();
+    if err.contains("超时") || low.contains("timeout") || low.contains("timed out") {
+        format!(
+            "本次模型响应超时（{err}）。\n多半是复杂看图推理耗时较长或临时网络波动，登录态正常无需重登；你直接再发一句「再看看」会自动带上刚才那张图重试。"
+        )
+    } else if err.contains("登录")
+        || err.contains("授权")
+        || low.contains("unauthorized")
+        || low.contains("unauthenticated")
+        || low.contains("401")
+        || low.contains("login")
+    {
+        format!(
+            "模型授权或登录态异常（{err}）。\n请前往 http://127.0.0.1:18765/ 重新登录 Neon (agy) 或切换其他在线模型。"
+        )
+    } else if err.contains("代理")
+        || low.contains("proxy")
+        || low.contains("connect")
+        || low.contains("tls")
+        || low.contains("dns")
+    {
+        format!(
+            "模型网络/代理连接异常（{err}）。\n请检查本机代理状态，或前往 http://127.0.0.1:18765/ 检查模型健康状态。"
+        )
+    } else {
+        format!(
+            "实时生成失败：{err}\n可前往 http://127.0.0.1:18765/ 实时监控日志查看完整排障详情。"
+        )
     }
 }
 
@@ -179,6 +304,7 @@ struct LaneDispatcher {
     sandbox: Arc<SandboxExecutor>,
     cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
     anti_loop: Arc<Mutex<AntiLoopGuard>>,
+    recent_media: Arc<Mutex<RecentMediaCache>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
     requeue_tx: mpsc::UnboundedSender<CanonicalEvent>,
     cancel: CancellationToken,
@@ -199,6 +325,7 @@ impl LaneDispatcher {
             sandbox,
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
             anti_loop: Arc::new(Mutex::new(AntiLoopGuard::default())),
+            recent_media: Arc::new(Mutex::new(RecentMediaCache::default())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             requeue_tx,
             cancel,
@@ -228,6 +355,7 @@ impl LaneDispatcher {
                 let sandbox = self.sandbox.clone();
                 let cooldowns = self.cooldowns.clone();
                 let anti_loop = self.anti_loop.clone();
+                let recent_media = self.recent_media.clone();
                 let in_flight = self.in_flight.clone();
                 let requeue_tx = self.requeue_tx.clone();
                 let cancel = self.cancel.clone();
@@ -251,7 +379,15 @@ impl LaneDispatcher {
                                             break;
                                         }
                                         let latest_text = batch.last().map(|e| e.text.as_str()).unwrap_or("");
-                                        let (quiet_dur, max_cap) = compute_debounce_window(&batch[0].target.chat_type, latest_text);
+                                        let latest_img_only = batch
+                                            .last()
+                                            .map(|e| is_image_only_bubble(&e.text, !e.image_paths.is_empty()))
+                                            .unwrap_or(false);
+                                        let (quiet_dur, max_cap) = compute_debounce_window(
+                                            &batch[0].target.chat_type,
+                                            latest_text,
+                                            latest_img_only,
+                                        );
                                         let elapsed = batch_start.elapsed();
                                         if elapsed >= max_cap {
                                             break;
@@ -328,7 +464,7 @@ impl LaneDispatcher {
                                 }
 
                                 if let Some(driver) = drivers.get(&merged.channel_id) {
-                                    handle_lane_event(&state, driver, &sandbox, &cooldowns, &anti_loop, &requeue_tx, merged).await;
+                                    handle_lane_event(&state, driver, &sandbox, &cooldowns, &anti_loop, &recent_media, &requeue_tx, merged).await;
                                 } else {
                                     warn!(channel = %merged.channel_id, "no registered driver for lane event");
                                 }
@@ -394,13 +530,34 @@ async fn handle_lane_event(
     sandbox: &Arc<SandboxExecutor>,
     cooldowns: &Arc<Mutex<HashMap<String, Instant>>>,
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
+    recent_media: &Arc<Mutex<RecentMediaCache>>,
     requeue_tx: &mpsc::UnboundedSender<CanonicalEvent>,
-    ev: LaneEvent,
+    mut ev: LaneEvent,
 ) {
     let cfg = state.config_store.get();
     let trace_id = ev.trace_id.clone();
     let zone = classify_trust_zone(&ev.target.name, &ev.target.chat_type, &cfg.owner_channels);
     let cd_key = format!("{}::{}", ev.channel_id, ev.target.name);
+
+    if !ev.image_paths.is_empty() {
+        recent_media.lock().expect("recent_media lock").record(&cd_key, &ev.image_paths);
+    } else if let Some((reattached, reason)) = recent_media
+        .lock()
+        .expect("recent_media lock")
+        .attach_if_relevant(&cd_key, &ev.text)
+    {
+        info!(target = %ev.target.name, images = reattached.len(), reason = reason, "stitched recent inbound media into follow-up turn");
+        state.memory.add_trace_event(
+            &ev.channel_id,
+            &trace_id,
+            "info",
+            "debounce",
+            &ev.target.name,
+            reason,
+            &serde_json::json!({"reattached_images": reattached}).to_string(),
+        );
+        ev.image_paths = reattached;
+    }
 
     // Anti-Loop Guard #1: drop self-echoes of our own recent outbound bubbles
     if anti_loop.lock().expect("anti_loop lock").is_recent_self_echo(&cd_key, &ev.text) {
@@ -446,7 +603,7 @@ async fn handle_lane_event(
     match zone {
         TrustZoneKind::OwnerZone => {
             let ctx = TrustContext::<OwnerZone>::owner(&trace_id, &ev.channel_id, &ev.target.name, "owner");
-            handle_owner_zone_turn(&ctx, state, driver, sandbox, anti_loop, requeue_tx, ev).await;
+            handle_owner_zone_turn(&ctx, state, driver, sandbox, anti_loop, recent_media, requeue_tx, ev).await;
         }
         TrustZoneKind::UntrustedZone => {
             // Anti-Loop Guard #2: 5-minute unprompted group reply cap (prevents bot-vs-bot loops)
@@ -511,7 +668,7 @@ async fn handle_lane_event(
                 &ev.target.name,
                 "peer",
             );
-            handle_untrusted_zone_turn(&ctx, state, driver, cooldowns, anti_loop, ev).await;
+            handle_untrusted_zone_turn(&ctx, state, driver, cooldowns, anti_loop, recent_media, ev).await;
         }
     }
 }
@@ -523,6 +680,7 @@ async fn handle_owner_zone_turn(
     driver: &Arc<dyn ChannelDriver>,
     sandbox: &Arc<SandboxExecutor>,
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
+    recent_media: &Arc<Mutex<RecentMediaCache>>,
     requeue_tx: &mpsc::UnboundedSender<CanonicalEvent>,
     ev: LaneEvent,
 ) {
@@ -795,6 +953,7 @@ async fn handle_owner_zone_turn(
         driver,
         None,
         anti_loop,
+        recent_media,
         Some(requeue_tx),
         ev,
         true,
@@ -810,6 +969,7 @@ async fn handle_untrusted_zone_turn(
     driver: &Arc<dyn ChannelDriver>,
     cooldowns: &Arc<Mutex<HashMap<String, Instant>>>,
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
+    recent_media: &Arc<Mutex<RecentMediaCache>>,
     ev: LaneEvent,
 ) {
     if let Some(reason) = detect_sensitive_intent(&ev.text) {
@@ -834,6 +994,7 @@ async fn handle_untrusted_zone_turn(
         driver,
         Some(cooldowns),
         anti_loop,
+        recent_media,
         None,
         ev,
         allow_send,
@@ -905,6 +1066,7 @@ async fn run_live_skill_reply(
     driver: &Arc<dyn ChannelDriver>,
     cooldowns: Option<&Arc<Mutex<HashMap<String, Instant>>>>,
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
+    recent_media: &Arc<Mutex<RecentMediaCache>>,
     requeue_tx: Option<&mpsc::UnboundedSender<CanonicalEvent>>,
     ev: LaneEvent,
     allow_send: bool,
@@ -1031,8 +1193,18 @@ async fn run_live_skill_reply(
         image_paths: ev.image_paths.clone(),
     };
     let resp = match state.model_manager.invoke(req).await {
-        Ok(r) => r,
+        Ok(r) => {
+            if !ev.image_paths.is_empty() {
+                let cd_key = format!("{}::{}", ev.channel_id, ev.target.name);
+                recent_media.lock().expect("recent_media lock").clear_failed(&cd_key);
+            }
+            r
+        }
         Err(e) => {
+            if !ev.image_paths.is_empty() {
+                let cd_key = format!("{}::{}", ev.channel_id, ev.target.name);
+                recent_media.lock().expect("recent_media lock").mark_failed(&cd_key);
+            }
             error!(
                 channel = %ev.channel_id,
                 target = %ev.target.name,
@@ -1051,9 +1223,7 @@ async fn run_live_skill_reply(
                 &serde_json::json!({"provider": snap.provider_id, "tier": tier.as_str(), "error": e.to_string()}).to_string(),
             );
             if zone == TrustZoneKind::OwnerZone && allow_send {
-                let err_msg = format!(
-                    "实时生成失败：{e}\n请前往 http://127.0.0.1:18765/ 检查 Neon (agy) 登录态或激活在线模型。"
-                );
+                let err_msg = format_owner_generation_error(&e.to_string());
                 let _ = driver
                     .execute(ActionIntent::SendReply {
                         thread_id: ev.target.name.clone(),
@@ -2170,12 +2340,50 @@ mod tests {
         assert!(!looks_incomplete_thought("今天天气真不错，开心！"));
         assert!(!looks_incomplete_thought("结果发现两天前到现在一直没有进货，太离谱了。"));
 
-        let (q_inc, cap) = compute_debounce_window("group", "被学校做局了");
+        let (q_inc, cap) = compute_debounce_window("group", "被学校做局了", false);
         assert_eq!(q_inc, Duration::from_secs(9));
         assert_eq!(cap, Duration::from_secs(16));
 
-        let (q_done, _) = compute_debounce_window("group", "今天终于搞定啦，开心！");
+        let (q_done, _) = compute_debounce_window("group", "今天终于搞定啦，开心！", false);
         assert_eq!(q_done, Duration::from_secs(5));
+
+        let (q_img_dm, cap_img_dm) = compute_debounce_window("user", "[对方发来一张表情包/图片]", true);
+        assert_eq!(q_img_dm, Duration::from_secs(6));
+        assert_eq!(cap_img_dm, Duration::from_secs(14));
+        assert!(is_image_only_bubble("[图片] [对方发来一张表情包/图片]", true));
+        assert!(!is_image_only_bubble("你帮我看看这是什么意思", true));
+    }
+
+    #[test]
+    fn recent_media_cache_stitches_failed_or_referenced_followups() {
+        let tmp = std::env::temp_dir().join(format!("yuzu_media_test_{}.png", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, b"fake").unwrap();
+        let p = tmp.display().to_string();
+
+        let mut cache = RecentMediaCache::default();
+        cache.record("wechat::owner", std::slice::from_ref(&p));
+
+        assert!(cache.attach_if_relevant("wechat::owner", "晚上吃啥").is_none());
+        let hit = cache.attach_if_relevant("wechat::owner", "你帮我看看是什么意思");
+        assert!(hit.is_some());
+        assert_eq!(hit.unwrap().0, vec![p.clone()]);
+
+        cache.mark_failed("wechat::owner");
+        let retry = cache.attach_if_relevant("wechat::owner", "再试下");
+        assert!(retry.is_some());
+        assert_eq!(retry.unwrap().0, vec![p]);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn owner_error_diagnostics_distinguish_timeout_from_auth() {
+        let t = format_owner_generation_error("agy CLI 调用超时（62s，model=gemini-helium-medium）");
+        assert!(t.contains("超时"));
+        assert!(t.contains("无需重登"));
+
+        let a = format_owner_generation_error("agy CLI 返回错误: 401 unauthorized");
+        assert!(a.contains("重新登录"));
     }
 
     #[test]

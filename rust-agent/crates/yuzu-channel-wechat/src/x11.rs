@@ -341,3 +341,240 @@ pub async fn paste_image_and_send(win: u32, rect: WindowRect, path: &Path) -> Re
 pub async fn paste_image_and_send(_win: u32, _rect: WindowRect, _path: &Path) -> Result<()> {
     bail!("x11 image paste is only available inside the Linux sandbox container")
 }
+
+/// Trims WeChat Image Viewer window chrome (top titlebar + bottom toolbar) and uniform dark
+/// pillarbox/letterbox borders so the vision model receives crisp, high-resolution image pixels.
+pub fn trim_viewer_chrome(img: &DynamicImage) -> DynamicImage {
+    use image::GenericImageView;
+    let (w, h) = img.dimensions();
+    if w < 180 || h < 220 {
+        return img.clone();
+    }
+    let top_bar = 44u32.min(h / 6);
+    let bot_bar = 54u32.min(h / 5);
+    let inner_h = h.saturating_sub(top_bar + bot_bar).max(100);
+    let cropped = img.crop_imm(0, top_bar, w, inner_h);
+    let rgb = cropped.to_rgb8();
+    let (cw, ch) = rgb.dimensions();
+
+    let is_dark_bg = |x: u32, y: u32| -> bool {
+        let p = rgb.get_pixel(x, y);
+        let max_c = p[0].max(p[1]).max(p[2]);
+        let min_c = p[0].min(p[1]).min(p[2]);
+        max_c <= 48 && (max_c - min_c) <= 10
+    };
+
+    let col_is_bg = |x: u32| -> bool {
+        let mut bg = 0u32;
+        let mut tot = 0u32;
+        for y in (0..ch).step_by(4) {
+            tot += 1;
+            if is_dark_bg(x, y) {
+                bg += 1;
+            }
+        }
+        tot > 0 && bg * 100 >= tot * 96
+    };
+
+    let row_is_bg = |y: u32| -> bool {
+        let mut bg = 0u32;
+        let mut tot = 0u32;
+        for x in (0..cw).step_by(4) {
+            tot += 1;
+            if is_dark_bg(x, y) {
+                bg += 1;
+            }
+        }
+        tot > 0 && bg * 100 >= tot * 96
+    };
+
+    let mut left = 0u32;
+    while left + 120 < cw && col_is_bg(left) {
+        left += 2;
+    }
+    let mut right = cw;
+    while right > left + 120 && col_is_bg(right - 1) {
+        right -= 2;
+    }
+    let mut top = 0u32;
+    while top + 120 < ch && row_is_bg(top) {
+        top += 2;
+    }
+    let mut bottom = ch;
+    while bottom > top + 120 && row_is_bg(bottom - 1) {
+        bottom -= 2;
+    }
+
+    let fw = right.saturating_sub(left).max(120).min(cw);
+    let fh = bottom.saturating_sub(top).max(120).min(ch);
+    cropped.crop_imm(left, top, fw, fh)
+}
+
+#[cfg(target_os = "linux")]
+pub fn find_wechat_viewer_window(main_win: u32) -> Result<Option<(u32, WindowRect)>> {
+    use std::collections::VecDeque;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, MapState};
+
+    let (conn, screen_num) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen_num].root;
+
+    let mut queue: VecDeque<(u32, u8)> = VecDeque::new();
+    queue.push_back((root, 0));
+
+    let mut best: Option<(u32, WindowRect, u64)> = None;
+    while let Some((parent, depth)) = queue.pop_front() {
+        if depth >= 4 {
+            continue;
+        }
+        let Ok(tree_cookie) = conn.query_tree(parent) else { continue };
+        let Ok(tree) = tree_cookie.reply() else { continue };
+        for win in tree.children {
+            queue.push_back((win, depth + 1));
+            if win == main_win {
+                continue;
+            }
+            let Ok(geom_cookie) = conn.get_geometry(win) else { continue };
+            let Ok(geom) = geom_cookie.reply() else { continue };
+            if geom.width < 260 || geom.height < 260 {
+                continue;
+            }
+            let Ok(attrs_cookie) = conn.get_window_attributes(win) else { continue };
+            let Ok(attrs) = attrs_cookie.reply() else { continue };
+            if attrs.map_state != MapState::VIEWABLE {
+                continue;
+            }
+            let name = conn
+                .get_property(false, win, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 256)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| String::from_utf8_lossy(&r.value).to_string())
+                .unwrap_or_default();
+            let class = conn
+                .get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| String::from_utf8_lossy(&r.value).to_lowercase())
+                .unwrap_or_default();
+
+            let is_wechat_win = class.contains("wechat")
+                || class.contains("weixin")
+                || name.contains("WeChat")
+                || name.contains("微信")
+                || name.contains("图片");
+            let is_helper = class.contains("wechatappex") || class.contains("selkies");
+            if is_wechat_win && !is_helper {
+                let (abs_x, abs_y) = conn
+                    .translate_coordinates(win, root, 0, 0)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| (r.dst_x as i32, r.dst_y as i32))
+                    .unwrap_or((geom.x as i32, geom.y as i32));
+                let area = (geom.width as u64) * (geom.height as u64);
+                if best.map_or(true, |(_, _, a)| area > a) {
+                    best = Some((
+                        win,
+                        WindowRect {
+                            x: abs_x,
+                            y: abs_y,
+                            width: geom.width as u32,
+                            height: geom.height as u32,
+                        },
+                        area,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(best.map(|(w, r, _)| (w, r)))
+}
+
+/// Clicks an incoming photo thumbnail in a whitelisted WeChat chat to open the official
+/// WeChat Image Viewer, captures the crisp full-resolution image, trims viewer chrome,
+/// and closes the viewer cleanly with Escape so WeChat returns to normal monitoring.
+#[cfg(target_os = "linux")]
+pub async fn capture_wechat_image_viewer_hd(
+    main_win: u32,
+    main_rect: WindowRect,
+    click_rel_x: i32,
+    click_rel_y: i32,
+) -> Result<Option<DynamicImage>> {
+    use tokio::process::Command;
+
+    click_window_rel(main_win, main_rect, click_rel_x, click_rel_y).await?;
+
+    let mut viewer: Option<(u32, WindowRect)> = None;
+    for _ in 0..8 {
+        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+        if let Ok(Some(found)) = find_wechat_viewer_window(main_win) {
+            viewer = Some(found);
+            break;
+        }
+    }
+
+    let Some((vwin, vrect)) = viewer else {
+        return Ok(None);
+    };
+
+    // Wait briefly for full-res image decoding inside the viewer window
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    // Re-read viewer geometry in case it auto-resized after decoding the image
+    let (vwin, vrect) = find_wechat_viewer_window(main_win)?.unwrap_or((vwin, vrect));
+    let captured = capture_window_bg(vwin, vrect).ok().map(|raw| trim_viewer_chrome(&raw));
+
+    // Cleanly dismiss viewer via Escape (and windowclose fallback if still open)
+    let _ = Command::new("xdotool")
+        .args(["windowactivate", "--sync", &vwin.to_string(), "key", "--clearmodifiers", "Escape"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+    if let Ok(Some((still_win, _))) = find_wechat_viewer_window(main_win) {
+        let _ = Command::new("xdotool")
+            .args(["windowclose", &still_win.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    }
+    let _ = Command::new("xdotool")
+        .args(["windowactivate", "--sync", &main_win.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+
+    Ok(captured)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn capture_wechat_image_viewer_hd(
+    _main_win: u32,
+    _main_rect: WindowRect,
+    _click_rel_x: i32,
+    _click_rel_y: i32,
+) -> Result<Option<DynamicImage>> {
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgb, RgbImage};
+
+    #[test]
+    fn trims_viewer_chrome_and_dark_pillarbox_preserving_photo() {
+        let mut rgb = RgbImage::from_pixel(600, 700, Rgb([26, 26, 26]));
+        // Draw bright phone screenshot centered inside [150..450, 60..630]
+        for y in 60..630 {
+            for x in 150..450 {
+                rgb.put_pixel(x, y, Rgb([242, 242, 242]));
+            }
+        }
+        let trimmed = trim_viewer_chrome(&DynamicImage::ImageRgb8(rgb));
+        assert!(trimmed.width() >= 290 && trimmed.width() <= 310, "w={}", trimmed.width());
+        assert!(trimmed.height() >= 560 && trimmed.height() <= 605, "h={}", trimmed.height());
+    }
+}

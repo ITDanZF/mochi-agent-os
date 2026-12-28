@@ -614,7 +614,13 @@ impl ModelAdapter for AgyHeadlessAdapter {
         let timeout = Duration::from_secs(timeout_secs + 4);
         let out = tokio::time::timeout(timeout, cmd.output())
             .await
-            .context("agy CLI 调用超时")?
+            .with_context(|| {
+                format!(
+                    "agy CLI 调用超时（{}s，model={model}，effort={effort}，images={}）",
+                    timeout_secs + 4,
+                    existing_images.len()
+                )
+            })?
             .context("启动 agy CLI 子进程失败")?;
 
         let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout)).trim().to_string();
