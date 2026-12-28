@@ -766,6 +766,17 @@ async fn api_sandbox_chat(
         }
     };
 
+    let is_expert_skill = skill.name == "wechat-expert-advisor";
+    let sandbox_ai_tag = if is_expert_skill {
+        let stripped = cfg
+            .default_ai_tag
+            .trim()
+            .trim_matches(|c| matches!(c, '【' | '】' | '[' | ']'))
+            .trim();
+        format!("【{stripped} · 专家模式】")
+    } else {
+        cfg.default_ai_tag.clone()
+    };
     let turn = IncomingTurn {
         target_name: payload.target_name.clone(),
         chat_type: payload.chat_type.clone(),
@@ -773,8 +784,8 @@ async fn api_sandbox_chat(
         senders: payload.senders.clone(),
         has_image: false,
         is_high_priority: false,
-        ai_tag: cfg.default_ai_tag.clone(),
-        enable_memes: true,
+        ai_tag: sandbox_ai_tag,
+        enable_memes: !is_expert_skill,
         multi_bubble: true,
     };
     let target_policy = cfg
@@ -815,7 +826,6 @@ async fn api_sandbox_chat(
         &cfg.default_ai_tag,
     );
 
-    let is_expert_skill = skill.name == "wechat-expert-advisor";
     let effective_tier = if is_expert_skill && matches!(tier, RouteTier::Low | RouteTier::Medium) {
         RouteTier::High
     } else {
@@ -856,7 +866,7 @@ async fn api_sandbox_chat(
     let mut plan = match parse_llm_reply_json(
         &resp.text,
         &turn,
-        tier,
+        effective_tier,
         format!("{}:{}", resp.provider_id, resp.model_name),
         skill.name.clone(),
         resp.latency_ms,
@@ -946,10 +956,11 @@ async fn api_sandbox_chat(
         }));
     }
 
-    let checked = match st.persona.inspect_outbound_bubbles(
+    let checked = match st.persona.inspect_outbound_bubbles_with_cap(
         &plan.bubbles,
         "wechat-auto",
         zone == TrustZoneKind::UntrustedZone,
+        if is_expert_skill { Some(1400) } else { None },
     ) {
         Ok(r) => r,
         Err(e) => {

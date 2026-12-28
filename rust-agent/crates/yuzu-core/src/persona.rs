@@ -198,6 +198,16 @@ impl PersonaEngine {
         project_key: &str,
         forbid_owner_leaks: bool,
     ) -> Result<QualityGateReport> {
+        self.inspect_outbound_bubbles_with_cap(bubbles, project_key, forbid_owner_leaks, None)
+    }
+
+    pub fn inspect_outbound_bubbles_with_cap(
+        &self,
+        bubbles: &[String],
+        project_key: &str,
+        forbid_owner_leaks: bool,
+        max_chars_override: Option<usize>,
+    ) -> Result<QualityGateReport> {
         const SECRET_MARKERS: &[&str] = &[
             "/root/.gemini/antigravity-cli",
             "DEEPSEEK_API_KEY",
@@ -208,7 +218,9 @@ impl PersonaEngine {
         ];
         const OWNER_MEMORY_MARKERS: &[&str] = &["[主人画像 USER.md]", "[长期记忆 MEMORY.md]"];
 
-        let max_chars = self.max_reply_chars(project_key).max(40);
+        let max_chars = max_chars_override
+            .unwrap_or_else(|| self.max_reply_chars(project_key))
+            .max(40);
         let mut banned_phrases: Vec<&str> = Vec::new();
         for s in &self.yaml.forbidden.machine_connectors {
             banned_phrases.push(s.as_str());

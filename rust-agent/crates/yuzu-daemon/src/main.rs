@@ -1645,10 +1645,11 @@ async fn run_live_skill_reply(
     }
 
     // 5. Post-generation Persona & Leak Quality Gate
-    let checked = match state.persona.inspect_outbound_bubbles(
+    let checked = match state.persona.inspect_outbound_bubbles_with_cap(
         &plan.bubbles,
         "wechat-auto",
         zone == TrustZoneKind::UntrustedZone,
+        if is_expert_run { Some(1400) } else { None },
     ) {
         Ok(r) => r,
         Err(e) => {
