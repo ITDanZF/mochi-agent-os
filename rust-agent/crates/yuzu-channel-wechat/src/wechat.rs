@@ -13,8 +13,10 @@ use crate::inbox::{
 };
 use crate::ocr::{OcrEngine, OcrLine, TesseractOcrEngine};
 use crate::x11::{
-    capture_wechat_image_viewer_hd, capture_window_bg, click_window_rel, find_wechat_window,
-    paste_image_and_send, paste_text_and_send, search_and_open_chat, WindowRect,
+    capture_root_region_bg, capture_wechat_image_viewer_hd, capture_window_bg, click_abs_screen,
+    click_window_rel, find_wechat_window, paste_image_and_send, paste_text_and_send,
+    press_escape_key, read_clipboard_text, right_click_window_rel, search_and_open_chat,
+    WindowRect,
 };
 use anyhow::{bail, Result};
 use async_trait::async_trait;
@@ -49,6 +51,10 @@ impl From<WeChatState> for DriverStatus {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatMessage {
     pub side: String, // "left" | "center" | "right"
@@ -65,6 +71,12 @@ pub struct ChatMessage {
     pub file_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_ext: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_voice_transcript: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,6 +99,8 @@ struct DriverRuntimeInner {
     last_sidebar_previews: Mutex<HashMap<String, String>>,
     known_wechat_files: Mutex<HashSet<PathBuf>>,
     clicked_undownloaded_cards: Mutex<HashSet<String>>,
+    transcribed_voice_keys: Mutex<HashSet<String>>,
+    copied_card_keys: Mutex<HashSet<String>>,
     differ: Mutex<FrameDiffer>,
     last_full_ocr: Mutex<Option<Instant>>,
     last_health: RwLock<DriverHealth>,
@@ -347,6 +361,7 @@ impl DriverRuntimeInner {
                 continue;
             }
             // Drop any residual OCR fragment whose box overlaps a detected media/photo object
+            // (prevents screenshot internals like "3.0M / &HSB" from leaking into text OCR!)
             let overlaps_media = mask_stats.media_objects.iter().any(|m| {
                 let (mx, my, mw, mh) = m.rect;
                 let mx0 = (mx as f32) - 6.0;
@@ -387,41 +402,63 @@ impl DriverRuntimeInner {
                 file_path: None,
                 file_name: None,
                 file_ext: None,
+                is_voice_transcript: false,
+                link_url: None,
+                link_title: None,
             });
         }
 
-        // Integrate masked non-text media objects (stickers, animated memes, photos) into the
-        // unified top-to-bottom timeline so:
-        // - Right-side outgoing memes anchor the bottom-of-thread boundary;
-        // - Left-side incoming stickers/images are cropped cleanly for native multimodal vision!
-        if !mask_stats.media_objects.is_empty() {
-            let has_left_media = mask_stats.media_objects.iter().any(|m| m.side == "left");
-            let mut sidebar_media_hint = String::new();
-            if has_left_media {
-                if let Some(preview_crop) = crop_active_sidebar_preview(&img, &self.geom) {
-                    if let Ok(preview_lines) = self.ocr.recognize(&preview_crop).await {
-                        let raw_preview: String = preview_lines
-                            .iter()
-                            .map(|l| l.text.trim())
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        if raw_preview.contains("动画表情")
-                            || raw_preview.contains("表情")
-                            || raw_preview.contains("图片")
-                        {
-                            sidebar_media_hint = raw_preview;
-                        }
-                    }
+        let is_whitelisted_chat = self.match_whitelist_canonical(&title).is_some();
+        let mut active_sidebar_preview = self
+            .visible_sidebar
+            .read()
+            .expect("sidebar lock")
+            .iter()
+            .find(|(s, _, _)| sidebar_row_matches_target(&s.title, &title))
+            .map(|(s, _, _)| s.preview.trim().to_string())
+            .unwrap_or_default();
+        if active_sidebar_preview.is_empty() && is_whitelisted_chat {
+            if let Some(preview_crop) = crop_active_sidebar_preview(&img, &self.geom) {
+                if let Ok(preview_lines) = self.ocr.recognize(&preview_crop).await {
+                    active_sidebar_preview = preview_lines
+                        .iter()
+                        .map(|l| l.text.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
                 }
             }
+        }
+        let sidebar_media_hint = if active_sidebar_preview.contains("动画表情")
+            || active_sidebar_preview.contains("表情")
+            || active_sidebar_preview.contains("图片")
+        {
+            active_sidebar_preview.clone()
+        } else {
+            String::new()
+        };
 
+        let last_right_top_before_media = messages
+            .iter()
+            .filter(|m| m.side == "right" && !m.text.trim().is_empty())
+            .map(|m| m.top)
+            .fold(-1.0_f32, f32::max);
+        let mut extracted_link_in_snapshot = false;
+
+        // Integrate masked non-text media objects (stickers, animated memes, photos, link cards, mini-programs)
+        // into the unified top-to-bottom timeline.
+        if !mask_stats.media_objects.is_empty() {
             let _ = std::fs::create_dir_all(&self.inbound_media_dir);
-            let is_whitelisted_chat = self.match_whitelist_canonical(&title).is_some();
             let last_left_media_idx = mask_stats
                 .media_objects
                 .iter()
                 .rposition(|m| m.side == "left");
+            let last_right_media_top = mask_stats
+                .media_objects
+                .iter()
+                .filter(|m| m.side == "right")
+                .map(|m| m.rect.1 as f32)
+                .fold(last_right_top_before_media, f32::max);
 
             for (idx, media) in mask_stats.media_objects.iter().enumerate() {
                 if media.side == "right" {
@@ -435,6 +472,9 @@ impl DriverRuntimeInner {
                         file_path: None,
                         file_name: None,
                         file_ext: None,
+                        is_voice_transcript: false,
+                        link_url: None,
+                        link_title: None,
                     });
                 } else if media.side == "left" {
                     let (mx, my, mw, mh) = media.rect;
@@ -443,20 +483,136 @@ impl DriverRuntimeInner {
                     if my <= 4 && mh < 220 {
                         continue;
                     }
+                    let is_latest_left_media = Some(idx) == last_left_media_idx;
+                    let is_after_last_reply = (my as f32) > last_right_media_top;
+                    let kind = classify_left_media_card(
+                        &active_sidebar_preview,
+                        mw,
+                        mh,
+                        is_latest_left_media && is_after_last_reply,
+                    );
+
+                    // Stage 3A: Honest Mini-Program notice (never click/open Mini-Program runtime)
+                    if kind == LeftMediaKind::MiniProgram && is_whitelisted_chat {
+                        let card_title = clean_card_title_from_preview(&active_sidebar_preview);
+                        let notice = if card_title.is_empty() {
+                            "[小程序卡片] 对方转发了一个微信小程序（当前桌面端暂不支持自动打开小程序内部页面，可请对方截图或复制关键文字发我）".to_string()
+                        } else {
+                            format!("[小程序卡片] 对方转发了微信小程序「{card_title}」（当前桌面端暂不支持自动打开小程序内部页面，可请对方截图或复制关键文字发我）")
+                        };
+                        messages.push(ChatMessage {
+                            side: "left".into(),
+                            text: notice,
+                            score: 1.0,
+                            top: my as f32,
+                            image_path: None,
+                            media_dhash: Some(media.dhash),
+                            file_path: None,
+                            file_name: None,
+                            file_ext: None,
+                            is_voice_transcript: false,
+                            link_url: None,
+                            link_title: None,
+                        });
+                        continue;
+                    }
+
+                    // Stage 3B: Official Account / Third-Party Share Card -> OCR-anchored right-click `复制链接`
+                    if kind == LeftMediaKind::LinkCard && is_whitelisted_chat {
+                        let card_key = format!("{}::card::{:016x}", title, media.dhash);
+                        let should_try_copy = self
+                            .copied_card_keys
+                            .lock()
+                            .expect("copied_card_keys lock")
+                            .insert(card_key);
+                        if should_try_copy {
+                            let click_x = (msg_left + mx + mw / 2) as i32;
+                            let click_y = (msg_top + my + mh / 2) as i32;
+                            match self
+                                .right_click_and_select_menu(
+                                    win,
+                                    rect,
+                                    click_x,
+                                    click_y,
+                                    &["复制链接", "复制网址"],
+                                )
+                                .await
+                            {
+                                Ok(true) => {
+                                    tokio::time::sleep(Duration::from_millis(180)).await;
+                                    let clip = read_clipboard_text().await.unwrap_or_default();
+                                    if let Some(url) =
+                                        yuzu_core::ingest::extract_urls_from_text(&clip).into_iter().next()
+                                    {
+                                        let mut card_title =
+                                            clean_card_title_from_preview(&active_sidebar_preview);
+                                        if card_title.is_empty() {
+                                            let crop = msg_img.crop_imm(mx, my, mw, mh);
+                                            if let Ok(clines) = self.ocr.recognize(&crop).await {
+                                                card_title = clines
+                                                    .iter()
+                                                    .map(|l| l.text.trim())
+                                                    .filter(|s| !s.is_empty())
+                                                    .take(2)
+                                                    .collect::<Vec<_>>()
+                                                    .join(" ");
+                                            }
+                                        }
+                                        if card_title.is_empty() {
+                                            card_title = "公众号/分享文章".to_string();
+                                        }
+                                        info!(
+                                            target = %title,
+                                            title = %card_title,
+                                            url = %url,
+                                            "extracted share-card URL via WeChat right-click copy-link"
+                                        );
+                                        extracted_link_in_snapshot = true;
+                                        messages.push(ChatMessage {
+                                            side: "left".into(),
+                                            text: card_title.clone(),
+                                            score: 1.0,
+                                            top: my as f32,
+                                            image_path: None,
+                                            media_dhash: Some(media.dhash),
+                                            file_path: None,
+                                            file_name: None,
+                                            file_ext: None,
+                                            is_voice_transcript: false,
+                                            link_url: Some(url),
+                                            link_title: Some(card_title),
+                                        });
+                                        continue;
+                                    }
+                                }
+                                Ok(false) => {
+                                    info!(target = %title, "card context menu had no 复制链接; falling back to image crop");
+                                }
+                                Err(e) => {
+                                    warn!(target = %title, error = %e, "right-click copy-link failed; falling back to image crop");
+                                }
+                            }
+                        }
+                    }
+
                     let crop = msg_img.crop_imm(mx, my, mw, mh);
                     let fname = format!("wx_media_{:016x}.png", media.dhash);
                     let fpath = self.inbound_media_dir.join(&fname);
                     if !fpath.exists() {
+                        // For NEW incoming photos/screenshots in whitelisted chats, click once to open
+                        // WeChat's official Image Viewer and capture crisp full-res pixels (solving blurry
+                        // 114x237 thumbnail OCR on phone screenshots), then close cleanly with Escape!
                         let is_sticker_preview = sidebar_media_hint.contains("动画表情")
                             || sidebar_media_hint.contains("[表情]");
-                        let looks_like_photo = !is_sticker_preview
+                        let looks_like_photo = kind == LeftMediaKind::PhotoOrSticker
+                            && !is_sticker_preview
                             && (sidebar_media_hint.contains("图片")
                                 || mh >= 150
                                 || mw >= 165
                                 || mh * 100 >= mw * 138
                                 || mw * 100 >= mh * 138);
                         let mut final_img = crop;
-                        if is_whitelisted_chat && Some(idx) == last_left_media_idx && looks_like_photo {
+                        if is_whitelisted_chat && is_latest_left_media && looks_like_photo {
                             let click_x = (msg_left + mx + mw / 2) as i32;
                             let click_y = (msg_top + my + mh / 2) as i32;
                             match capture_wechat_image_viewer_hd(win, rect, click_x, click_y).await {
@@ -482,7 +638,9 @@ impl DriverRuntimeInner {
                             let _ = std::fs::set_permissions(&fpath, std::fs::Permissions::from_mode(0o644));
                         }
                     }
-                    let label = if Some(idx) == last_left_media_idx && !sidebar_media_hint.is_empty() {
+                    let label = if kind == LeftMediaKind::LinkCard {
+                        "[公众号/链接卡片 · 未能直接复制到网址，已附上卡片截图]".to_string()
+                    } else if is_latest_left_media && !sidebar_media_hint.is_empty() {
                         format!("[对方发来表情包/图片 · 微信预览：{}]", sidebar_media_hint)
                     } else {
                         "[对方发来一张表情包/图片]".to_string()
@@ -497,12 +655,234 @@ impl DriverRuntimeInner {
                         file_path: None,
                         file_name: None,
                         file_ext: None,
+                        is_voice_transcript: false,
+                        link_url: None,
+                        link_title: None,
                     });
                 }
             }
             messages.sort_by(|a, b| a.top.partial_cmp(&b.top).unwrap_or(std::cmp::Ordering::Equal));
         }
 
+        // Stage 3C: Dark-mode Share Card fallback when WeChat renders the link card with text-like bg
+        // (kept as OCR text lines instead of masked media) while sidebar clearly shows `[链接]`.
+        if is_whitelisted_chat
+            && !extracted_link_in_snapshot
+            && (active_sidebar_preview.contains("[链接]") || active_sidebar_preview.contains("链接]"))
+        {
+            let last_right_top = messages
+                .iter()
+                .filter(|m| m.side == "right" && !m.text.trim().is_empty())
+                .map(|m| m.top)
+                .fold(-1.0_f32, f32::max);
+            if let Some(card_msg) = messages
+                .iter()
+                .rev()
+                .find(|m| {
+                    m.side == "left"
+                        && m.top > last_right_top
+                        && m.image_path.is_none()
+                        && m.file_path.is_none()
+                        && m.link_url.is_none()
+                })
+                .cloned()
+            {
+                let card_key = format!("{}::textcard::{:.0}", title, card_msg.top / 24.0);
+                let should_try = self
+                    .copied_card_keys
+                    .lock()
+                    .expect("copied_card_keys lock")
+                    .insert(card_key);
+                if should_try {
+                    let click_x = (msg_left + 115).min(w.saturating_sub(20)) as i32;
+                    let click_y = (msg_top + (card_msg.top.max(6.0) as u32) + 10)
+                        .min(h.saturating_sub(20)) as i32;
+                    if let Ok(true) = self
+                        .right_click_and_select_menu(
+                            win,
+                            rect,
+                            click_x,
+                            click_y,
+                            &["复制链接", "复制网址"],
+                        )
+                        .await
+                    {
+                        tokio::time::sleep(Duration::from_millis(180)).await;
+                        let clip = read_clipboard_text().await.unwrap_or_default();
+                        if let Some(url) =
+                            yuzu_core::ingest::extract_urls_from_text(&clip).into_iter().next()
+                        {
+                            let mut card_title =
+                                clean_card_title_from_preview(&active_sidebar_preview);
+                            if card_title.is_empty() {
+                                card_title = card_msg.text.trim().to_string();
+                            }
+                            info!(
+                                target = %title,
+                                title = %card_title,
+                                url = %url,
+                                "extracted text-rendered share-card URL via WeChat copy-link"
+                            );
+                            messages.push(ChatMessage {
+                                side: "left".into(),
+                                text: card_title.clone(),
+                                score: 1.0,
+                                top: card_msg.top + 2.0,
+                                image_path: None,
+                                media_dhash: None,
+                                file_path: None,
+                                file_name: None,
+                                file_ext: None,
+                                is_voice_transcript: false,
+                                link_url: Some(url),
+                                link_title: Some(card_title),
+                            });
+                            messages.sort_by(|a, b| {
+                                a.top
+                                    .partial_cmp(&b.top)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 2: Voice Message Auto-Transcription via Linux WeChat 4.1 official right-click `转文字`
+        if is_whitelisted_chat {
+            let last_right_top = messages
+                .iter()
+                .filter(|m| m.side == "right" && !m.text.trim().is_empty())
+                .map(|m| m.top)
+                .fold(-1.0_f32, f32::max);
+            let mut drop_voice_label_indices: Vec<usize> = Vec::new();
+            let mut voice_candidate: Option<(usize, f32, u32)> = None;
+            {
+                let transcribed_guard = self
+                    .transcribed_voice_keys
+                    .lock()
+                    .expect("transcribed_voice_keys lock");
+                for (idx, m) in messages.iter().enumerate().rev() {
+                    if m.side != "left"
+                        || m.top <= last_right_top
+                        || m.image_path.is_some()
+                        || m.file_path.is_some()
+                        || m.link_url.is_some()
+                        || m.is_voice_transcript
+                    {
+                        continue;
+                    }
+                    let Some(secs) = parse_voice_bubble_seconds(&m.text) else {
+                        continue;
+                    };
+                    let v_key = format!("{}::voice::{secs}::{:.0}", title, m.top / 24.0);
+                    let already_has_transcript = messages.iter().any(|other| {
+                        other.side == "left"
+                            && other.top > m.top + 12.0
+                            && other.top <= m.top + 135.0
+                            && other.image_path.is_none()
+                            && parse_voice_bubble_seconds(&other.text).is_none()
+                    });
+                    if already_has_transcript || transcribed_guard.contains(&v_key) {
+                        // Suppress raw `5"` duration label once transcript is rendered or already processed,
+                        // preventing scan 2 from emitting raw `5"` as a spurious text message.
+                        drop_voice_label_indices.push(idx);
+                        continue;
+                    }
+                    if voice_candidate.is_none() {
+                        voice_candidate = Some((idx, m.top, secs));
+                    }
+                }
+            }
+
+            if let Some((v_idx, v_top, secs)) = voice_candidate {
+                let v_key = format!("{}::voice::{secs}::{:.0}", title, v_top / 24.0);
+                let should_transcribe = self
+                    .transcribed_voice_keys
+                    .lock()
+                    .expect("transcribed_voice_keys lock")
+                    .insert(v_key);
+                if should_transcribe {
+                    let click_x = (msg_left + 88).min(w.saturating_sub(20)) as i32;
+                    let click_y =
+                        (msg_top + (v_top.max(6.0) as u32) + 12).min(h.saturating_sub(20)) as i32;
+                    info!(
+                        target = %title,
+                        secs = secs,
+                        x = click_x,
+                        y = click_y,
+                        "detected inbound voice bubble; triggering WeChat official 转文字"
+                    );
+                    match self
+                        .right_click_and_select_menu(
+                            win,
+                            rect,
+                            click_x,
+                            click_y,
+                            &["转文字", "转为文字"],
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            let wait_secs = ((secs / 4).clamp(2, 5)) as u64;
+                            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                            let mut transcript = String::new();
+                            if let Ok(img2) = capture_window_bg(win, rect) {
+                                let msg_img2 = img2.crop_imm(msg_left, msg_top, msg_w, msg_h);
+                                let (masked2, _) = mask_non_text_bubbles(&msg_img2);
+                                if let Ok(lines2) = self.ocr.recognize(&masked2).await {
+                                    let existing_texts: HashSet<String> = messages
+                                        .iter()
+                                        .map(|m| m.text.trim().to_string())
+                                        .collect();
+                                    let new_parts: Vec<String> = lines2
+                                        .into_iter()
+                                        .filter(|l| {
+                                            l.top > v_top + 10.0
+                                                && l.top <= v_top + 230.0
+                                                && (l.left / pane_w) < 0.45
+                                                && !l.text.trim().is_empty()
+                                                && parse_voice_bubble_seconds(&l.text).is_none()
+                                                && !existing_texts.contains(l.text.trim())
+                                        })
+                                        .map(|l| l.text.trim().to_string())
+                                        .collect();
+                                    transcript = new_parts.join(" ").trim().to_string();
+                                }
+                            }
+                            if !transcript.is_empty() {
+                                info!(target = %title, secs = secs, transcript = %transcript, "voice bubble transcribed cleanly");
+                                messages[v_idx].text = transcript;
+                                messages[v_idx].is_voice_transcript = true;
+                            } else {
+                                warn!(target = %title, secs = secs, "WeChat voice-to-text produced empty transcript");
+                                messages[v_idx].text = format!(
+                                    "（{secs}秒语音，微信未能识别出文字，可请对方重说或直接打字说明）"
+                                );
+                                messages[v_idx].is_voice_transcript = true;
+                            }
+                        }
+                        Ok(false) => {
+                            info!(target = %title, secs = secs, "right-click menu did not show 转文字; dismissed safely");
+                        }
+                        Err(e) => {
+                            warn!(target = %title, error = %e, "voice right-click transcription failed");
+                        }
+                    }
+                }
+            }
+            if !drop_voice_label_indices.is_empty() {
+                drop_voice_label_indices.sort_unstable_by(|a, b| b.cmp(a));
+                for idx in drop_voice_label_indices {
+                    if idx < messages.len() {
+                        messages.remove(idx);
+                    }
+                }
+            }
+        }
+
+        // Stage 1 Document Ingestion: detect newly downloaded WeChat files in `/config/xwechat_files/*/msg/file/`
+        // (or trigger a single safe click when a whitelisted chat displays an undownloaded allowed document card).
         if self.match_whitelist_canonical(&title).is_some() {
             let mut new_files = self.collect_new_wechat_files();
             if new_files.is_empty() {
@@ -548,6 +928,9 @@ impl DriverRuntimeInner {
                             file_path: Some(ingested.readable_path.display().to_string()),
                             file_name: Some(ingested.file_name),
                             file_ext: Some(ingested.ext),
+                            is_voice_transcript: false,
+                            link_url: None,
+                            link_title: None,
                         });
                     }
                     Err(e) => {
@@ -566,6 +949,9 @@ impl DriverRuntimeInner {
                             file_path: None,
                             file_name: None,
                             file_ext: None,
+                            is_voice_transcript: false,
+                            link_url: None,
+                            link_title: None,
                         });
                     }
                 }
@@ -724,6 +1110,7 @@ impl DriverRuntimeInner {
                 }
                 let cy = (l.top + l.bottom) * 0.5;
                 if cy < split_y {
+                    // Exclude clock digits starting near the right edge of title_crop
                     if l.left < (tw as f32 - 6.0) {
                         title_parts.push(s.to_string());
                     }
@@ -836,7 +1223,7 @@ impl WeChatDriver {
         let inbound_files_dir = inbound_media_dir
             .parent()
             .map(|p| p.join("inbound_files"))
-            .unwrap_or_else(|| PathBuf::from("/app/data/inbound_files"));
+            .unwrap_or_else(|| PathBuf::from("/app/projects/wechat-auto/data/inbound_files"));
 
         let inner = Arc::new(DriverRuntimeInner {
             ocr,
@@ -849,6 +1236,8 @@ impl WeChatDriver {
             last_sidebar_previews: Mutex::new(HashMap::new()),
             known_wechat_files: Mutex::new(known_files),
             clicked_undownloaded_cards: Mutex::new(HashSet::new()),
+            transcribed_voice_keys: Mutex::new(HashSet::new()),
+            copied_card_keys: Mutex::new(HashSet::new()),
             differ: Mutex::new(FrameDiffer::default()),
             last_full_ocr: Mutex::new(None),
             last_health: RwLock::new(DriverHealth {
@@ -1121,7 +1510,7 @@ impl ChannelDriver for WeChatDriver {
             supports_multi_bubble: true,
             supports_mentions: true,
             supports_images: true,
-            supports_voice_transcribe: false,
+            supports_voice_transcribe: true,
             supports_moments_or_feed: false,
             supports_friend_requests: false,
             max_single_message_chars: 100,
@@ -1376,6 +1765,17 @@ fn push_chat_message_block(blocks: &mut Vec<ContentBlock>, item: &ChatMessage) {
             ext: item.file_ext.clone().unwrap_or_default(),
             excerpt: t.to_string(),
         });
+    } else if let Some(ref url) = item.link_url {
+        blocks.push(ContentBlock::Link {
+            title: item
+                .link_title
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| if t.is_empty() { "分享链接".into() } else { t.to_string() }),
+            url: url.clone(),
+        });
+    } else if item.is_voice_transcript && !t.is_empty() {
+        blocks.push(ContentBlock::AudioTranscript { text: t.to_string() });
     } else if let Some(ref p) = item.image_path {
         blocks.push(ContentBlock::Image {
             local_path: PathBuf::from(p),
@@ -1383,6 +1783,126 @@ fn push_chat_message_block(blocks: &mut Vec<ContentBlock>, item: &ChatMessage) {
         });
     } else if !t.is_empty() {
         blocks.push(ContentBlock::Text { text: t.to_string() });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftMediaKind {
+    MiniProgram,
+    LinkCard,
+    PhotoOrSticker,
+}
+
+fn classify_left_media_card(
+    sidebar_preview: &str,
+    mw: u32,
+    mh: u32,
+    is_latest_after_reply: bool,
+) -> LeftMediaKind {
+    if !is_latest_after_reply {
+        return LeftMediaKind::PhotoOrSticker;
+    }
+    if sidebar_preview.contains("[小程序]") || sidebar_preview.contains("小程序]") {
+        return LeftMediaKind::MiniProgram;
+    }
+    if sidebar_preview.contains("[链接]") || sidebar_preview.contains("链接]") {
+        return LeftMediaKind::LinkCard;
+    }
+    if !sidebar_preview.contains("图片")
+        && !sidebar_preview.contains("表情")
+        && mw >= 210
+        && (78..=155).contains(&mh)
+        && mw * 10 >= mh * 16
+    {
+        return LeftMediaKind::LinkCard;
+    }
+    LeftMediaKind::PhotoOrSticker
+}
+
+fn clean_card_title_from_preview(preview: &str) -> String {
+    let mut s = preview.trim();
+    for prefix in ["[链接]", "[小程序]", "链接]", "小程序]"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    s.trim().to_string()
+}
+
+/// Parses a WeChat voice bubble duration label such as `5"`, `12”`, `))) 8"`, `3'`, `15″`, `6秒`.
+/// Strictly rejects normal prose, CJK sentences, or out-of-range numbers (>60s).
+fn parse_voice_bubble_seconds(text: &str) -> Option<u32> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 14 {
+        return None;
+    }
+    // Reject ASCII letters or non-"秒" CJK characters so normal text never triggers voice click
+    if trimmed.chars().any(|c| {
+        c.is_ascii_alphabetic()
+            || (('\u{4e00}'..='\u{9fff}').contains(&c) && c != '秒')
+    }) {
+        return None;
+    }
+    let has_marker = trimmed
+        .chars()
+        .any(|c| matches!(c, '"' | '”' | '“' | '″' | '\'' | '’' | '′' | '秒'));
+    if !has_marker {
+        return None;
+    }
+    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits.len() > 2 {
+        return None;
+    }
+    let secs: u32 = digits.parse().ok()?;
+    (1..=60).contains(&secs).then_some(secs)
+}
+
+/// Safe OCR-anchored context-menu matcher:
+/// Matches ONLY explicit safe target labels (`转文字`, `复制链接`, etc.) on short menu-sized lines,
+/// and strictly rejects any line containing destructive actions (`删除`, `撤回`, `清空`, `举报`, etc.).
+fn find_safe_menu_item_coords(lines: &[OcrLine], target_labels: &[&str]) -> Option<(f32, f32)> {
+    const DANGEROUS_MENU_WORDS: &[&str] = &[
+        "删除", "撤回", "清空", "举报", "投诉", "多选", "转发", "引用", "收藏", "退出",
+    ];
+    for line in lines {
+        let compact: String = line.text.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.is_empty() || compact.chars().count() > 10 {
+            continue;
+        }
+        if DANGEROUS_MENU_WORDS.iter().any(|bad| compact.contains(bad)) {
+            continue;
+        }
+        if target_labels.iter().any(|lbl| compact.contains(lbl)) {
+            return Some((line.cx(), (line.top + line.bottom) * 0.5));
+        }
+    }
+    None
+}
+
+impl DriverRuntimeInner {
+    /// Opens WeChat's native right-click context menu, OCRs the bounded root-window popup region,
+    /// clicks ONLY an explicitly matched safe item, and immediately presses Escape on any miss.
+    async fn right_click_and_select_menu(
+        &self,
+        win: u32,
+        rect: WindowRect,
+        rel_x: i32,
+        rel_y: i32,
+        target_labels: &[&str],
+    ) -> Result<bool> {
+        let (abs_x, abs_y) = right_click_window_rel(win, rect, rel_x, rel_y).await?;
+        let (menu_img, origin_x, origin_y) =
+            capture_root_region_bg(abs_x - 36, abs_y - 230, 300, 460)?;
+        let lines = self.ocr.recognize(&menu_img).await.unwrap_or_default();
+        if let Some((mx, my)) = find_safe_menu_item_coords(&lines, target_labels) {
+            let click_x = origin_x + mx.round() as i32;
+            let click_y = origin_y + my.round() as i32;
+            click_abs_screen(click_x, click_y).await?;
+            Ok(true)
+        } else {
+            press_escape_key().await;
+            Ok(false)
+        }
     }
 }
 
@@ -1440,6 +1960,7 @@ impl DriverRuntimeInner {
                         known.insert(p.clone());
                         found.push(p);
                     } else {
+                        // Old file discovered later -> seed without triggering
                         known.insert(p);
                     }
                 }
@@ -1449,6 +1970,7 @@ impl DriverRuntimeInner {
     }
 }
 
+/// Detects a left-side undownloaded document card in OCR lines (e.g. `台账.xlsx` + `未下载`).
 fn find_undownloaded_file_card(messages: &[ChatMessage]) -> Option<(f32, String)> {
     const EXTS: &[&str] = &[".pdf", ".xlsx", ".docx", ".pptx", ".csv", ".txt", ".md"];
     let last_right_idx = messages
@@ -1491,7 +2013,69 @@ mod tests {
             file_path: None,
             file_name: None,
             file_ext: None,
+            is_voice_transcript: false,
+            link_url: None,
+            link_title: None,
         }
+    }
+
+    #[test]
+    fn parses_voice_bubble_seconds_and_rejects_normal_text() {
+        assert_eq!(parse_voice_bubble_seconds("5\""), Some(5));
+        assert_eq!(parse_voice_bubble_seconds("))) 12”"), Some(12));
+        assert_eq!(parse_voice_bubble_seconds("8'"), Some(8));
+        assert_eq!(parse_voice_bubble_seconds("60″"), Some(60));
+        assert_eq!(parse_voice_bubble_seconds("6秒"), Some(6));
+        // Reject out-of-range, normal sentences, and quoted prose
+        assert_eq!(parse_voice_bubble_seconds("0\""), None);
+        assert_eq!(parse_voice_bubble_seconds("75\""), None);
+        assert_eq!(parse_voice_bubble_seconds("5\" 苹果手机"), None);
+        assert_eq!(parse_voice_bubble_seconds("他说\"12点见\""), None);
+        assert_eq!(parse_voice_bubble_seconds("12:30"), None);
+    }
+
+    #[test]
+    fn safe_menu_matcher_selects_target_and_blocks_destructive_items() {
+        let lines = vec![
+            OcrLine { text: "转发".into(), score: 0.99, left: 10.0, top: 10.0, right: 60.0, bottom: 30.0 },
+            OcrLine { text: "删除转文字".into(), score: 0.99, left: 10.0, top: 40.0, right: 90.0, bottom: 60.0 },
+            OcrLine { text: "撤回".into(), score: 0.99, left: 10.0, top: 70.0, right: 60.0, bottom: 90.0 },
+            OcrLine { text: "转文字".into(), score: 0.98, left: 12.0, top: 100.0, right: 72.0, bottom: 120.0 },
+            OcrLine { text: "复制链接".into(), score: 0.98, left: 12.0, top: 130.0, right: 84.0, bottom: 150.0 },
+        ];
+        // Must skip "删除转文字" and hit genuine "转文字"
+        let (vx, vy) = find_safe_menu_item_coords(&lines, &["转文字", "转为文字"]).unwrap();
+        assert!((vx - 42.0).abs() < 0.1 && (vy - 110.0).abs() < 0.1);
+
+        let (lx, ly) = find_safe_menu_item_coords(&lines, &["复制链接", "复制网址"]).unwrap();
+        assert!((lx - 48.0).abs() < 0.1 && (ly - 140.0).abs() < 0.1);
+
+        // Destructive-only menu returns None (triggering immediate Escape)
+        let danger_only = vec![
+            OcrLine { text: "删除".into(), score: 0.99, left: 10.0, top: 10.0, right: 50.0, bottom: 30.0 },
+            OcrLine { text: "撤回".into(), score: 0.99, left: 10.0, top: 40.0, right: 50.0, bottom: 60.0 },
+        ];
+        assert!(find_safe_menu_item_coords(&danger_only, &["转文字"]).is_none());
+    }
+
+    #[test]
+    fn classifies_mini_program_and_link_cards_without_touching_stickers() {
+        assert_eq!(
+            classify_left_media_card("[小程序] 粤省事", 220, 200, true),
+            LeftMediaKind::MiniProgram
+        );
+        assert_eq!(
+            classify_left_media_card("[链接] 2026年医保最新缴费标准", 240, 110, true),
+            LeftMediaKind::LinkCard
+        );
+        assert_eq!(
+            classify_left_media_card("[动画表情] 我不怕", 140, 140, true),
+            LeftMediaKind::PhotoOrSticker
+        );
+        assert_eq!(
+            classify_left_media_card("[图片]", 240, 110, true),
+            LeftMediaKind::PhotoOrSticker
+        );
     }
 
     #[test]
@@ -1522,7 +2106,7 @@ mod tests {
         // Already replied (green bubble is last) -> MUST return empty
         let replied = vec![
             msg("left", "你好"),
-            msg("right", "【Mochi Agent】\n哈喽呀"),
+            msg("right", "【AI - Mochi】\n哈喽呀"),
         ];
         assert!(collect_trailing_unreplied_left(&replied, true).is_empty());
 

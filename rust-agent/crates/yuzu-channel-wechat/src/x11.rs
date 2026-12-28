@@ -559,6 +559,131 @@ pub async fn capture_wechat_image_viewer_hd(
     Ok(None)
 }
 
+/// Captures a bounded rectangle from the X11 root window (seeing override-redirect Qt popup menus
+/// such as WeChat's right-click context menu for "转文字" and "复制链接").
+#[cfg(target_os = "linux")]
+pub fn capture_root_region_bg(x: i32, y: i32, width: u32, height: u32) -> Result<(DynamicImage, i32, i32)> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
+
+    let (conn, screen_num) = x11rb::connect(None)?;
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let sw = screen.width_in_pixels as i32;
+    let sh = screen.height_in_pixels as i32;
+
+    let rx = x.clamp(0, (sw - 1).max(0));
+    let ry = y.clamp(0, (sh - 1).max(0));
+    let rw = (width as i32).min(sw - rx).max(1) as u16;
+    let rh = (height as i32).min(sh - ry).max(1) as u16;
+
+    let reply = conn
+        .get_image(ImageFormat::Z_PIXMAP, root, rx as i16, ry as i16, rw, rh, u32::MAX)?
+        .reply()?;
+
+    let mut rgba = RgbaImage::new(rw as u32, rh as u32);
+    let data = &reply.data;
+    for (i, pixel) in rgba.pixels_mut().enumerate() {
+        let off = i * 4;
+        if off + 3 < data.len() {
+            *pixel = image::Rgba([data[off + 2], data[off + 1], data[off], 255]);
+        }
+    }
+    Ok((DynamicImage::ImageRgba8(rgba), rx, ry))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn capture_root_region_bg(_x: i32, _y: i32, _width: u32, _height: u32) -> Result<(DynamicImage, i32, i32)> {
+    bail!("x11 root capture is only available inside the Linux sandbox container")
+}
+
+#[cfg(target_os = "linux")]
+pub async fn right_click_window_rel(win: u32, rect: WindowRect, rel_x: i32, rel_y: i32) -> Result<(i32, i32)> {
+    use tokio::process::Command;
+    let abs_x = rect.x + rel_x.clamp(4, rect.width as i32 - 4);
+    let abs_y = rect.y + rel_y.clamp(4, rect.height as i32 - 4);
+    let _ = Command::new("xdotool")
+        .args([
+            "windowactivate",
+            "--sync",
+            &win.to_string(),
+            "mousemove",
+            "--sync",
+            &abs_x.to_string(),
+            &abs_y.to_string(),
+            "click",
+            "3",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(280)).await;
+    Ok((abs_x, abs_y))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn right_click_window_rel(_win: u32, _rect: WindowRect, _rel_x: i32, _rel_y: i32) -> Result<(i32, i32)> {
+    bail!("x11 right-click is only available inside the Linux sandbox container")
+}
+
+#[cfg(target_os = "linux")]
+pub async fn click_abs_screen(abs_x: i32, abs_y: i32) -> Result<()> {
+    use tokio::process::Command;
+    let _ = Command::new("xdotool")
+        .args([
+            "mousemove",
+            "--sync",
+            &abs_x.to_string(),
+            &abs_y.to_string(),
+            "click",
+            "1",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn click_abs_screen(_abs_x: i32, _abs_y: i32) -> Result<()> {
+    bail!("x11 abs click is only available inside the Linux sandbox container")
+}
+
+#[cfg(target_os = "linux")]
+pub async fn press_escape_key() {
+    use tokio::process::Command;
+    let _ = Command::new("xdotool")
+        .args(["key", "--clearmodifiers", "Escape"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn press_escape_key() {}
+
+#[cfg(target_os = "linux")]
+pub async fn read_clipboard_text() -> Result<String> {
+    use tokio::process::Command;
+    let mut cmd = Command::new("xclip");
+    cmd.args(["-o", "-selection", "clipboard"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(2), cmd.output()).await??;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn read_clipboard_text() -> Result<String> {
+    Ok(String::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

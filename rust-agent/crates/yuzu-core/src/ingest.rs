@@ -630,6 +630,7 @@ pub fn extract_html_title_and_text(html: &str) -> (String, String) {
     static RE_SCRIPT: OnceLock<Regex> = OnceLock::new();
     static RE_TITLE: OnceLock<Regex> = OnceLock::new();
     static RE_OG_TITLE: OnceLock<Regex> = OnceLock::new();
+    static RE_MP_BODY: OnceLock<Regex> = OnceLock::new();
     static RE_TAGS: OnceLock<Regex> = OnceLock::new();
     static RE_WS: OnceLock<Regex> = OnceLock::new();
 
@@ -643,6 +644,11 @@ pub fn extract_html_title_and_text(html: &str) -> (String, String) {
         Regex::new(r#"(?is)<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']"#)
             .expect("valid og regex")
     });
+    // WeChat Official Account (`mp.weixin.qq.com`) places clean article body inside `id="js_content"`.
+    let re_mp_body = RE_MP_BODY.get_or_init(|| {
+        Regex::new(r#"(?is)<div[^>]+id=["']js_content["'][^>]*>(.*?)</div>\s*<script"#)
+            .expect("valid mp body regex")
+    });
     let re_tags = RE_TAGS.get_or_init(|| Regex::new(r"(?is)<[^>]+>").expect("valid tag regex"));
     let re_ws = RE_WS.get_or_init(|| Regex::new(r"[ \t\r]+").expect("valid ws regex"));
 
@@ -653,8 +659,14 @@ pub fn extract_html_title_and_text(html: &str) -> (String, String) {
         .map(|m| decode_html_entities(m.as_str()).trim().to_string())
         .unwrap_or_default();
 
+    let focused_html = re_mp_body
+        .captures(html)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
+        .unwrap_or(html);
+
     // Remove scripts/styles/head, convert block endings to newlines, strip remaining tags
-    let no_scripts = re_script.replace_all(html, "\n");
+    let no_scripts = re_script.replace_all(focused_html, "\n");
     let block_breaks = no_scripts
         .replace("</p>", "\n")
         .replace("</div>", "\n")
@@ -727,6 +739,20 @@ mod tests {
         assert!(body.contains("重要通知"));
         assert!(body.contains("12月31日前完成缴费"));
         assert!(!body.contains("alert(1)"));
+    }
+
+    #[test]
+    fn focuses_wechat_mp_js_content_body_and_og_title() {
+        let html = r#"<html><head><meta property="og:title" content="示例市2026年度人才补贴申领指南" /><title>微信公众平台</title></head>
+        <body><div class="nav">顶部无关导航菜单</div>
+        <div class="rich_media_content" id="js_content"><p>符合条件的本科毕业生可申领生活补贴。</p><p>截止日期：2026年12月31日。</p></div>
+        <script>var a=1;</script><div class="footer">底部广告</div></body></html>"#;
+        let (title, body) = extract_html_title_and_text(html);
+        assert_eq!(title, "示例市2026年度人才补贴申领指南");
+        assert!(body.contains("符合条件的本科毕业生可申领生活补贴"));
+        assert!(body.contains("截止日期：2026年12月31日"));
+        assert!(!body.contains("顶部无关导航菜单"));
+        assert!(!body.contains("底部广告"));
     }
 
     #[tokio::test]
