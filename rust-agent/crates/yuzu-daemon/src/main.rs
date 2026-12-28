@@ -21,7 +21,7 @@ use yuzu_core::{
     append_ai_tag, classify_tier, detect_sensitive_intent, parse_llm_reply_json,
     trust::classify_trust_zone, ActionIntent, CanonicalEvent, ChannelDriver, ConfigStore,
     ContextCompiler, DriverStatus, IncomingTurn, MonitorTarget, OwnerZone, PersonaEngine,
-    RouteTier, TrustContext, TrustZoneKind, UntrustedData, UntrustedZone,
+    RouteTier, TrustContext, TrustZoneKind, UntrustedData, UntrustedZone, VoiceCapabilityContext,
 };
 use yuzu_memory::BrainMemoryStore;
 use yuzu_models::{
@@ -1475,25 +1475,21 @@ async fn run_live_skill_reply(
             );
         }
     }
-    if let Some((_, ref planned_dialect)) = evaluate_voice_trigger(
+    let planned_voice_trigger = evaluate_voice_trigger(
         cfg.voice.enabled,
         ev.target.allows_voice_reply(),
         driver.capabilities().supports_voice_send,
         false,
         ev.inbound_has_voice,
         &ev.text,
-    ) {
-        if !extra_prompt.trim().is_empty() {
-            extra_prompt.push('\n');
-        }
-        let dialect_hint = planned_dialect
-            .as_deref()
-            .map(|d| format!("（目标方言：{d}，请直接使用地道{d}口语用词）"))
-            .unwrap_or_default();
-        extra_prompt.push_str(&format!(
-            "【原生语音回复能力已就绪】本轮系统会自动把你的回复文字转为微信原生绿色语音条发出{dialect_hint}。请直接用自然口语、简短生动地开口回应（控制在 60 字以内体验最佳，不要带网址或 Markdown 符号），切勿再说“我是纯文字发不了语音”！"
-        ));
-    }
+    );
+    let voice_cap_ctx = VoiceCapabilityContext {
+        runtime_available: cfg.voice.enabled && driver.capabilities().supports_voice_send,
+        target_allowed: ev.target.allows_voice_reply(),
+        will_send_voice_this_turn: planned_voice_trigger.is_some(),
+        planned_dialect: planned_voice_trigger.as_ref().and_then(|(_, d)| d.clone()),
+        is_expert_summary_mode: is_expert_run,
+    };
     let mut mem_snap = state.memory.load_snapshot(
         zone,
         &soul_ssot,
@@ -1503,6 +1499,7 @@ async fn run_live_skill_reply(
         state.skills.render_frontmatter_catalog(),
         extra_prompt,
     );
+    mem_snap.voice_capability = voice_cap_ctx.clone();
     if zone == TrustZoneKind::OwnerZone {
         mem_snap.global_overview = Some(
             build_owner_global_overview(state, driver, &ev.target.name).await,
@@ -1692,6 +1689,10 @@ async fn run_live_skill_reply(
             if zone == TrustZoneKind::OwnerZone {
                 exp_mem.global_overview = mem_snap.global_overview.clone();
             }
+            exp_mem.voice_capability = VoiceCapabilityContext {
+                is_expert_summary_mode: true,
+                ..voice_cap_ctx.clone()
+            };
             let (exp_recent, exp_history_images) = state
                 .memory
                 .recent_turns_with_media(&ev.channel_id, &ev.target.name, exp_tier.history_window())
@@ -1863,6 +1864,95 @@ async fn run_live_skill_reply(
                     .to_string(),
                 );
                 plan = esc_plan;
+            }
+        }
+    }
+
+    // 4b-2. Live Voice Self-Contradiction Guard:
+    // If this turn WILL be delivered as a real WeChat voice bubble (not sensitive, not skipped)
+    // yet the draft still self-denies voice capability ("我是纯文字发不了语音" / "没有麦克风"),
+    // perform 1 live regeneration retry with an explicit corrective prompt (never a canned template!).
+    if voice_cap_ctx.will_send_voice_this_turn
+        && !plan.skip
+        && !plan.sensitive
+        && detect_voice_denial_contradiction(&plan.bubbles)
+    {
+        let retry_tier = match tier {
+            RouteTier::Low => RouteTier::Medium,
+            other => other,
+        };
+        warn!(
+            target = %ev.target.name,
+            draft = %plan.bubbles.join(" | "),
+            "detected voice self-denial contradiction on voice-triggered turn; triggering 1-hop live rewrite"
+        );
+        state.memory.add_trace_event(
+            &ev.channel_id,
+            tid,
+            "warn",
+            "voice_guard",
+            &ev.target.name,
+            "检测到语音自知冲突（草稿误称不能发语音），已触发实时纠偏重写",
+            &serde_json::json!({
+                "draft": plan.bubbles,
+                "retry_tier": retry_tier.as_str(),
+            })
+            .to_string(),
+        );
+        let mut guard_mem = mem_snap.clone();
+        if !guard_mem.extra_prompt.trim().is_empty() {
+            guard_mem.extra_prompt.push('\n');
+        }
+        guard_mem.extra_prompt.push_str(
+            "【纠偏重写指令】你刚才的草稿误称“不能发语音/只能打字/纯文字”，但本轮系统马上就会把你的回复直接合成微信原生绿色语音条发出去！请彻底重写为自然生动、直接用口语说话的回复（严禁再说发不了语音、纯文字、没麦克风；若对方让你唱歌，直接用语音念/说唱两句并俏皮自嘲五音不全即可）。",
+        );
+        let guard_compiled = state.compiler.compile(
+            zone,
+            &guard_mem,
+            &ev.channel_id,
+            &ev.target.name,
+            &ev.target.chat_type,
+            &ev.target.custom_note,
+            &recent,
+            &UntrustedData::new(
+                format!("{}:{}:{}", ev.channel_id, ev.target.chat_type, ev.target.name),
+                &ev.text,
+            ),
+            snap.capabilities.supports_vision,
+            retry_tier,
+            &ai_tag,
+        );
+        let guard_req = ModelRequest {
+            system_prompt: guard_compiled.system_prompt,
+            user_prompt: guard_compiled.user_prompt,
+            tier: retry_tier,
+            timeout_secs: snap.profile.smart_timeout,
+            temperature: snap.profile.temperature,
+            max_tokens: snap.profile.max_tokens,
+            image_paths: ev.image_paths.clone(),
+            history_image_paths: history_images.clone(),
+            attachment_paths: ev.attachment_paths.clone(),
+            enable_tools: false,
+        };
+        if let Ok(guard_resp) = state.model_manager.invoke(guard_req).await {
+            if let Ok(guard_plan) = parse_llm_reply_json(
+                &guard_resp.text,
+                &turn,
+                retry_tier,
+                format!("{}:{}", guard_resp.provider_id, guard_resp.model_name),
+                skill.name.clone(),
+                plan.latency_ms + guard_resp.latency_ms,
+            ) {
+                state.memory.add_trace_event(
+                    &ev.channel_id,
+                    tid,
+                    "info",
+                    "voice_guard",
+                    &ev.target.name,
+                    &format!("语音自知纠偏重写完成：{}", guard_plan.bubbles.join(" | ")),
+                    &serde_json::json!({"rewritten": guard_plan.bubbles}).to_string(),
+                );
+                plan = guard_plan;
             }
         }
     }
@@ -2936,18 +3026,44 @@ async fn main() -> Result<()> {
 }
 
 /// Detects explicit user requests asking the Agent to reply with a voice message,
-/// strictly avoiding false positives on unrelated phrases like "Python语言" or "自然语言".
+/// honoring explicit negations ("别发语音", "不用语音", "打字就行") and strictly
+/// avoiding false positives on unrelated phrases like "Python语言" or "自然语言".
 fn detect_explicit_voice_request(text: &str) -> bool {
     let low = text.trim().to_lowercase();
     if low.is_empty() {
         return false;
     }
+    const NEGATIONS: &[&str] = &[
+        "别发语音", "不要发语音", "不用发语音", "别用语音", "不要用语音", "不用语音",
+        "别发声音", "不要发声音", "打字就行", "发文字就行", "发字就行", "文字回我",
+        "文字回复", "别发条语音", "no voice", "don't send voice", "dont send voice",
+    ];
+    if NEGATIONS.iter().any(|n| low.contains(n)) {
+        return false;
+    }
     const PATTERNS: &[&str] = &[
-        "发语音", "发条语音", "发个语音", "发段语音", "用语音", "语音回复", "语音回我",
-        "语音说", "语音讲", "语音聊", "说给我听", "念给我听", "读给我听", "讲给我听",
-        "发段话给我听", "开口说", "send voice", "voice reply",
+        "发语音", "发条语音", "发个语音", "发段语音", "来条语音", "来个语音", "来段语音",
+        "回条语音", "回个语音", "用语音", "语音回复", "语音回我", "语音说", "语音讲",
+        "语音聊", "说给我听", "念给我听", "读给我听", "讲给我听", "唱给我听", "给我唱",
+        "唱首歌给我", "唱一首给我", "发段话给我听", "说两句给我听", "讲两句给我听",
+        "开口说", "听听你的声音", "听你声音", "用粤语说", "用粤语回", "用粤语讲",
+        "用粤语聊", "用广东话说", "用东北话说", "用东北话回", "用东北话讲",
+        "用陕西话说", "用陕西话回", "用台湾腔说", "用台湾腔回", "send voice", "voice reply",
     ];
     PATTERNS.iter().any(|p| low.contains(p))
+}
+
+/// Detects blatant voice self-denial contradictions when a turn is actually scheduled
+/// to be delivered as a native WeChat voice bubble (while allowing honest singing/melody jokes).
+fn detect_voice_denial_contradiction(bubbles: &[String]) -> bool {
+    let joined = bubbles.join(" ").to_lowercase();
+    const CONTRADICTIONS: &[&str] = &[
+        "发不了语音", "不能发语音", "无法发语音", "不会发语音", "没法发语音",
+        "不支持发语音", "发不出语音", "不能用语音", "只能发文字", "只能打字",
+        "纯文字ai", "纯文字打工人", "纯文字助手", "没有麦克风", "没麦克风",
+        "cannot send voice", "can't send voice", "text-only",
+    ];
+    CONTRADICTIONS.iter().any(|p| joined.contains(p))
 }
 
 /// Detects Chinese dialect cues from explicit requests or unmistakable lexical footprints.
@@ -3143,5 +3259,24 @@ mod tests {
         let (spoken2, follow2) = prepare_voice_and_text_delivery(&long_expert, true, 80, 60);
         assert!(spoken2.chars().count() <= 60);
         assert_eq!(follow2.len(), 2);
+    }
+
+    #[test]
+    fn voice_request_respects_negations_natural_dialect_phrasings_and_denial_guard() {
+        assert!(!detect_explicit_voice_request("今天在开会别发语音，打字就行"));
+        assert!(!detect_explicit_voice_request("不用发语音了"));
+        assert!(detect_explicit_voice_request("来条语音跟我打个招呼"));
+        assert!(detect_explicit_voice_request("用粤语回我两句"));
+        assert!(detect_explicit_voice_request("唱给我听听看"));
+
+        assert!(detect_voice_denial_contradiction(&[
+            "哈哈我是纯文字AI，发不了语音啦～".to_string()
+        ]));
+        assert!(detect_voice_denial_contradiction(&[
+            "抱歉我现在没有麦克风只能打字".to_string()
+        ]));
+        assert!(!detect_voice_denial_contradiction(&[
+            "语音条能直接开口念给你听，不过咱五音不全带不动旋律哈哈！".to_string()
+        ]));
     }
 }

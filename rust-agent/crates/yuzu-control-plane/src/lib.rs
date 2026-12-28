@@ -21,7 +21,7 @@ use yuzu_channel_wechat::generate_meme_card;
 use yuzu_core::{
     classify_tier, detect_sensitive_intent, parse_llm_reply_json, trust::classify_trust_zone,
     ContextCompiler, DriverHealth, DriverStatus, IncomingTurn, PersonaEngine, RouteTier,
-    TrustZoneKind, UntrustedData,
+    TrustZoneKind, UntrustedData, VoiceCapabilityContext,
 };
 use yuzu_memory::BrainMemoryStore;
 use yuzu_models::{find_agy_executable, ModelRequest, ModelRuntimeManager};
@@ -865,7 +865,13 @@ async fn api_sandbox_chat(
         .unwrap_or("balanced");
     let tier = classify_tier(&turn, snap.enable_tiered_routing).apply_policy(target_policy);
     let soul_ssot = st.persona.compile_soul_prompt("wechat-auto");
-    let mem_snap = st.memory.load_snapshot(
+    let target_allows_voice = cfg
+        .targets
+        .iter()
+        .find(|t| t.name == payload.target_name)
+        .map(|t| t.allows_voice_reply())
+        .unwrap_or_else(|| payload.chat_type != "group");
+    let mut mem_snap = st.memory.load_snapshot(
         zone,
         &soul_ssot,
         &payload.target_name,
@@ -874,6 +880,13 @@ async fn api_sandbox_chat(
         st.skills.render_frontmatter_catalog(),
         cfg.persona_extra_prompt.clone(),
     );
+    mem_snap.voice_capability = VoiceCapabilityContext {
+        runtime_available: cfg.voice.enabled,
+        target_allowed: target_allows_voice,
+        will_send_voice_this_turn: false,
+        planned_dialect: None,
+        is_expert_summary_mode: is_expert_skill,
+    };
     let (recent, history_images) = st
         .memory
         .recent_turns_with_media(&payload.channel_id, &payload.target_name, tier.history_window())

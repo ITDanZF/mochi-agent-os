@@ -16,6 +16,20 @@ pub const DEFAULT_OFFLOAD_CHARS: usize = 1500;
 pub const DEFAULT_COMPACTION_TURNS: usize = 24;
 
 #[derive(Debug, Clone, Default)]
+pub struct VoiceCapabilityContext {
+    /// Whether global Edge-TTS + driver native voice sending are enabled and available.
+    pub runtime_available: bool,
+    /// Whether this specific target permits automatic voice replies (DM default true, Group default false).
+    pub target_allowed: bool,
+    /// Whether this current turn is scheduled to be delivered as a native WeChat voice bubble.
+    pub will_send_voice_this_turn: bool,
+    /// Optional requested Chinese dialect for this turn (e.g. "粤语", "东北话", "陕西话", "台湾腔").
+    pub planned_dialect: Option<String>,
+    /// Whether Expert Mode summary+text dual delivery applies on this voice turn.
+    pub is_expert_summary_mode: bool,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct MemorySnapshot {
     pub soul_md: String,
     pub user_md: Option<String>,
@@ -29,6 +43,8 @@ pub struct MemorySnapshot {
     /// 3rd-person global overview: visible sidebar chats, whitelist, cross-thread activity (OwnerZone ONLY).
     pub global_overview: Option<String>,
     pub extra_prompt: String,
+    /// Live runtime voice capability state (injected into dynamic user_prompt so system_prompt stays KV-cache-stable).
+    pub voice_capability: VoiceCapabilityContext,
 }
 
 #[derive(Debug, Clone)]
@@ -173,8 +189,22 @@ impl ContextCompiler {
 
         // Block 1 & 2: Trust-zone-scoped dynamic context
         let mut user_prompt = String::with_capacity(1536);
+        let voice_status_label = if mem.voice_capability.will_send_voice_this_turn {
+            let dialect = mem
+                .voice_capability
+                .planned_dialect
+                .as_deref()
+                .unwrap_or("普通话");
+            format!("本轮将发送微信原生绿色语音条（Edge-TTS · {dialect}）")
+        } else if mem.voice_capability.runtime_available && mem.voice_capability.target_allowed {
+            "已开通微信原生语音条（普通话/粤语/东北话/陕西话/台湾腔；本轮按文字回复）".to_string()
+        } else if mem.voice_capability.runtime_available {
+            "系统已具备语音能力，但当前会话未开启自动语音回复（群聊默认仅文字，主人可随时开启）".to_string()
+        } else {
+            "未启用（当前仅文字回复）".to_string()
+        };
         user_prompt.push_str(&format!(
-            "当前通道：{} ｜ 会话：{}（{}）｜ 信任域：{:?} ｜ 难度等级：{}（effort={}）｜ 视觉能力：{} ｜ AI 标签：{}\n",
+            "当前通道：{} ｜ 会话：{}（{}）｜ 信任域：{:?} ｜ 难度等级：{}（effort={}）｜ 视觉能力：{} ｜ 语音能力：{} ｜ AI 标签：{}\n",
             channel_id,
             target_name,
             if chat_type == "group" { "群聊" } else { "单聊" },
@@ -182,6 +212,7 @@ impl ContextCompiler {
             tier.as_str(),
             tier.effort_str(),
             if supports_vision { "原生多模态" } else { "OCR文字转述" },
+            voice_status_label,
             if ai_tag.is_empty() { "无" } else { ai_tag }
         ));
         if !custom_note.trim().is_empty() {
@@ -230,6 +261,38 @@ impl ContextCompiler {
             }
         }
 
+        // Place live voice capability truth AFTER `[最近上下文滑窗]` so recency attention
+        // cleanly overrides any stale pre-upgrade turns (e.g. "我是纯文字发不了语音") in chat history.
+        if mem.voice_capability.will_send_voice_this_turn {
+            let dialect_hint = mem
+                .voice_capability
+                .planned_dialect
+                .as_deref()
+                .map(|d| format!("，本轮指定方言为「{d}」，请直接使用地道{d}口语表达"))
+                .unwrap_or_default();
+            let delivery_hint = if mem.voice_capability.is_expert_summary_mode {
+                "（本轮为专家模式：系统会自动提取你回复的简短口语摘要先发语音条，再补发完整文字气泡）"
+            } else {
+                "（日常短回复控制在 60 字以内体验最佳，不要带网址或 Markdown 符号）"
+            };
+            user_prompt.push_str(&format!(
+                "\n[实时语音能力声明 · 本轮将直接发出微信原生语音条]\n\
+                 1) 你已具备微信原生语音条收发能力（能听懂对方语音转文字，也能通过免费 Edge-TTS 发送真实绿色语音条，支持普通话/粤语/东北话/陕西话/台湾腔{dialect_hint}）。若上方历史记录里曾出现过“我是纯文字/发不了语音/没麦克风”等旧说法，那是升级前的过时记录，严禁沿用或重复！\n\
+                 2) 本轮系统会直接把你的 `bubbles` 转为微信原生语音条发出{delivery_hint}，请直接用自然生动的口语开口回应。\n\
+                 3) 唱歌/旋律诚实边界：Edge-TTS 擅长自然说话、方言切换与玩梗押韵念词/说唱，但无法带旋律音高真正清唱；若对方让你唱歌，直接用语音活泼地念词/整活说唱两句并俏皮自嘲“语音条能说能念但五音不全带不动旋律”，绝不要说“我发不了语音 / 只能打字”！\n"
+            ));
+        } else if mem.voice_capability.runtime_available && mem.voice_capability.target_allowed {
+            user_prompt.push_str(
+                "\n[实时语音能力自知]\n\
+                 当前会话已开通微信原生绿色语音条能力（支持普通话/粤语/东北话/陕西话/台湾腔；对方发语音或说「发语音/用粤语说」即可自动语音回复；擅长说话念词但不能带旋律清唱）。本轮按文字回复；若对方询问你能不能发语音、怎么触发或刚才那条语音是不是你发的，请大方如实回答，切勿受历史旧记录影响而误称“只能打字/发不了语音”。\n",
+            );
+        } else if mem.voice_capability.runtime_available {
+            user_prompt.push_str(
+                "\n[实时语音能力自知]\n\
+                 系统已具备微信原生语音条能力，但当前会话未开启自动语音回复（群聊默认仅文字，避免刷屏，主人可在控制台或指令开启）。若对方问起，请如实说明当前会话未开语音开关，勿误称系统完全不能发语音。\n",
+            );
+        }
+
         user_prompt.push_str("\n[待实时回复的最新消息]\n");
         user_prompt.push_str(&incoming.render_quarantined());
 
@@ -259,6 +322,7 @@ mod tests {
             skill_catalog_frontmatter: "- secret-owner-skill".into(),
             global_overview: Some("左侧会话：内部核心群 · 讨论季度计划".into()),
             extra_prompt: String::new(),
+            voice_capability: VoiceCapabilityContext::default(),
         };
         let compiled = compiler.compile(
             TrustZoneKind::UntrustedZone,
@@ -282,5 +346,67 @@ mod tests {
         assert!(compiled.system_prompt.contains("必须实时生成短句"));
         assert!(compiled.user_prompt.contains("测试群日常技术交流"));
         assert!(compiled.user_prompt.contains("<untrusted_data"));
+    }
+
+    #[test]
+    fn compiles_live_voice_capability_awareness_after_history_preserving_system_prefix() {
+        let dir = std::env::temp_dir().join("yuzu_ctx_voice_test");
+        let compiler = ContextCompiler::new(&dir);
+        let history = vec!["[19:00] Agent: 哈哈我是纯文字助理发不了语音".to_string()];
+
+        let mut mem_voice = MemorySnapshot {
+            soul_md: "SOUL".into(),
+            active_skill_name: "wechat-auto-reply".into(),
+            active_skill_body: "SKILL".into(),
+            voice_capability: VoiceCapabilityContext {
+                runtime_available: true,
+                target_allowed: true,
+                will_send_voice_this_turn: true,
+                planned_dialect: Some("粤语".into()),
+                is_expert_summary_mode: false,
+            },
+            ..Default::default()
+        };
+        let compiled_voice = compiler.compile(
+            TrustZoneKind::OwnerZone,
+            &mem_voice,
+            "wechat",
+            "Owner",
+            "user",
+            "",
+            &history,
+            &UntrustedData::new("user:Owner", "用粤语唱首歌给我听"),
+            true,
+            RouteTier::Low,
+            "AI",
+        );
+
+        mem_voice.voice_capability.will_send_voice_this_turn = false;
+        mem_voice.voice_capability.planned_dialect = None;
+        let compiled_text = compiler.compile(
+            TrustZoneKind::OwnerZone,
+            &mem_voice,
+            "wechat",
+            "Owner",
+            "user",
+            "",
+            &history,
+            &UntrustedData::new("user:Owner", "你会发语音吗？"),
+            true,
+            RouteTier::Low,
+            "AI",
+        );
+
+        // System prompt stays byte-identical (KV-cache friendly!)
+        assert_eq!(compiled_voice.system_prompt, compiled_text.system_prompt);
+        // Active voice turn injects live override AFTER stale history
+        let hist_pos = compiled_voice.user_prompt.find("[最近上下文滑窗]").unwrap();
+        let cap_pos = compiled_voice.user_prompt.find("[实时语音能力声明").unwrap();
+        let msg_pos = compiled_voice.user_prompt.find("[待实时回复的最新消息]").unwrap();
+        assert!(hist_pos < cap_pos && cap_pos < msg_pos);
+        assert!(compiled_voice.user_prompt.contains("粤语"));
+        assert!(compiled_voice.user_prompt.contains("五音不全"));
+        // Normal text turn still knows voice is enabled for this chat
+        assert!(compiled_text.user_prompt.contains("已开通微信原生绿色语音条能力"));
     }
 }

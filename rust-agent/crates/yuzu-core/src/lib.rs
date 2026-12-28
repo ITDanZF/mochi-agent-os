@@ -14,7 +14,9 @@ pub use config::{
     default_profile_for, default_profiles, mask_secret, AgentConfig, ConfigStore, LlmConfig,
     ModelProfile, MonitorTarget, UiGeometryConfig, PROVIDER_ORDER,
 };
-pub use context::{CompiledPrompt, ContextCompiler, MemorySnapshot, OffloadResult};
+pub use context::{
+    CompiledPrompt, ContextCompiler, MemorySnapshot, OffloadResult, VoiceCapabilityContext,
+};
 pub use persona::{PersonaEngine, QualityGateReport};
 pub use routing::{
     append_ai_tag, classify_tier, detect_sensitive_intent, parse_llm_reply_json,

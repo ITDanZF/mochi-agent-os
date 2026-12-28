@@ -226,6 +226,7 @@ impl BrainMemoryStore {
             },
             global_overview: None,
             extra_prompt,
+            voice_capability: Default::default(),
         }
     }
 
