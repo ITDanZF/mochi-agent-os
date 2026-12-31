@@ -398,6 +398,15 @@ pub struct MaskedMediaBox {
     pub dhash: u64,
 }
 
+/// A detected valid text bubble kept during pre-OCR segmentation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedTextBubble {
+    /// Bounding box in `msg_img` pixels: `(x, y, width, height)`.
+    pub rect: (u32, u32, u32, u32),
+    /// Horizontal placement inside `msg_img`: `"left"` | `"right"`.
+    pub side: String,
+}
+
 /// Summary of pre-OCR message-pane segmentation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BubbleMaskStats {
@@ -405,6 +414,7 @@ pub struct BubbleMaskStats {
     pub kept_text_bubbles: usize,
     pub masked_non_text_objects: usize,
     pub media_objects: Vec<MaskedMediaBox>,
+    pub text_bubbles: Vec<DetectedTextBubble>,
 }
 
 /// Computes a 64-bit perceptual difference hash (9x8 grayscale horizontal gradient).
@@ -614,6 +624,7 @@ pub fn mask_non_text_bubbles(img: &DynamicImage) -> (DynamicImage, BubbleMaskSta
         kept_text_bubbles: 0,
         masked_non_text_objects: 0,
         media_objects: Vec::new(),
+        text_bubbles: Vec::new(),
     };
 
     for start in 0..total {
@@ -704,13 +715,19 @@ pub fn mask_non_text_bubbles(img: &DynamicImage) -> (DynamicImage, BubbleMaskSta
                     && colorful_ratio <= 0.18
                     && (!is_dark || bright_ratio <= 0.38)));
 
+        let px_x = ((min_x as u32) * 2).min(w.saturating_sub(1));
+        let px_y = ((min_y as u32) * 2).min(h.saturating_sub(1));
+        let px_w = ((bw as u32) * 2).min(w.saturating_sub(px_x));
+        let px_h = ((bh as u32) * 2).min(h.saturating_sub(px_y));
+
         if is_valid_bubble {
             stats.kept_text_bubbles += 1;
+            let side = if right_ratio >= 0.35 { "right" } else { "left" };
+            stats.text_bubbles.push(DetectedTextBubble {
+                rect: (px_x, px_y, px_w, px_h),
+                side: side.into(),
+            });
         } else {
-            let px_x = ((min_x as u32) * 2).min(w.saturating_sub(1));
-            let px_y = ((min_y as u32) * 2).min(h.saturating_sub(1));
-            let px_w = ((bw as u32) * 2).min(w.saturating_sub(px_x));
-            let px_h = ((bh as u32) * 2).min(h.saturating_sub(px_y));
             if area >= 64 {
                 // Count substantial masked objects (stickers, images, media cards)
                 stats.masked_non_text_objects += 1;
@@ -761,6 +778,7 @@ pub fn mask_non_text_bubbles(img: &DynamicImage) -> (DynamicImage, BubbleMaskSta
     }
 
     stats.media_objects.sort_by_key(|m| m.rect.1);
+    stats.text_bubbles.sort_by_key(|b| b.rect.1);
     (DynamicImage::ImageRgb8(out), stats)
 }
 
@@ -1223,5 +1241,25 @@ mod tests {
         assert_eq!(found[1].rect.1, 588);
         assert!(found[1].has_unread_red_dot);
         assert_eq!(found[1].transcribe_pill_center, Some((143, 606)));
+    }
+
+    #[test]
+    fn records_short_left_text_bubbles_in_mask_stats_for_targeted_ocr_rescue() {
+        let mut rgb = RgbImage::from_pixel(310, 640, Rgb([30, 30, 31]));
+        for y in 490..526 {
+            for x in 148..308 {
+                rgb.put_pixel(x, y, Rgb([40, 181, 97]));
+            }
+        }
+        for y in 589..625 {
+            for x in 8..78 {
+                rgb.put_pixel(x, y, Rgb([44, 44, 45]));
+            }
+        }
+        let (_, stats) = mask_non_text_bubbles(&DynamicImage::ImageRgb8(rgb));
+        assert_eq!(stats.text_bubbles.len(), 2);
+        assert_eq!(stats.text_bubbles[0].side, "right");
+        assert_eq!(stats.text_bubbles[1].side, "left");
+        assert!(stats.text_bubbles[1].rect.1 >= 588 && stats.text_bubbles[1].rect.1 <= 592);
     }
 }

@@ -8,6 +8,8 @@ yuzu-core = { path = "../yuzu-core" }
 yuzu-models = { path = "../yuzu-models" }
 yuzu-memory = { path = "../yuzu-memory" }
 yuzu-skills = { path = "../yuzu-skills" }
+yuzu-desktop = { path = "../yuzu-desktop" }
+yuzu-mcp = { path = "../yuzu-mcp" }
 yuzu-channel-wechat = { path = "../yuzu-channel-wechat" }
 tokio.workspace = true
 axum.workspace = true

@@ -6,6 +6,8 @@ members = [
     "crates/yuzu-memory",
     "crates/yuzu-skills",
     "crates/yuzu-sandbox",
+    "crates/yuzu-desktop",
+    "crates/yuzu-mcp",
     "crates/yuzu-channel-wechat",
     "crates/yuzu-control-plane",
     "crates/yuzu-daemon",

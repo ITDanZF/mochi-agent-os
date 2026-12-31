@@ -45,6 +45,7 @@ pub struct ControlPlaneState {
     pub drivers: RwLock<BTreeMap<String, DriverHealth>>,
     pub driver_handles: RwLock<BTreeMap<String, Arc<dyn yuzu_core::ChannelDriver>>>,
     pub agent_state: RwLock<String>,
+    pub mcp: Arc<yuzu_mcp::McpRuntime>,
 }
 
 #[derive(Deserialize)]
@@ -206,6 +207,13 @@ pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
         .route("/api/models/{provider_id}/activate", post(api_activate_slot))
         .route("/api/brain/summary", get(api_brain_summary))
         .route("/api/sandbox/chat", post(api_sandbox_chat))
+        .route("/mcp", post(api_mcp_post).delete(api_mcp_delete))
+        .route("/api/mcp/status", get(api_mcp_status))
+        .route("/api/mcp/settings", put(api_mcp_update_settings))
+        .route("/api/mcp/token/rotate", post(api_mcp_rotate_token))
+        .route("/api/mcp/emergency-stop", post(api_mcp_emergency_stop))
+        .route("/api/mcp/emergency-clear", post(api_mcp_emergency_clear))
+        .route("/api/mcp/lease/release", post(api_mcp_release_lease))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -1096,4 +1104,178 @@ fn normalize_model_policy(raw: &str) -> String {
         "flagship" => "flagship".into(),
         _ => "balanced".into(),
     }
+}
+
+#[derive(Deserialize)]
+struct McpSettingsPayload {
+    enabled: Option<bool>,
+    mode: Option<String>,
+    execution_mode: Option<String>,
+    lease_ttl_secs: Option<u64>,
+    human_takeover_pause: Option<bool>,
+    privacy_mask_enabled: Option<bool>,
+    privacy_masked_apps: Option<Vec<String>>,
+    shell_policy: Option<String>,
+    confirm_high_risk: Option<bool>,
+    default_max_edge: Option<u32>,
+    default_image_format: Option<String>,
+}
+
+async fn api_mcp_post(
+    State(st): State<Arc<ControlPlaneState>>,
+    headers: axum::http::HeaderMap,
+    body: Json<Value>,
+) -> Response {
+    yuzu_mcp::handle_mcp_post(State(st.mcp.clone()), headers, body).await
+}
+
+async fn api_mcp_delete(
+    State(st): State<Arc<ControlPlaneState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    yuzu_mcp::handle_mcp_delete(State(st.mcp.clone()), headers).await
+}
+
+async fn api_mcp_status(State(st): State<Arc<ControlPlaneState>>) -> Json<Value> {
+    let cfg = st.config_store.get();
+    let arb = st.mcp.arbitrator.status_snapshot();
+    let tools_count = yuzu_mcp::tools::tool_definitions()
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(0);
+    Json(json!({
+        "ok": true,
+        "endpoint": format!("http://127.0.0.1:{}/mcp", cfg.port),
+        "protocol_version": yuzu_mcp::MCP_PROTOCOL_VERSION,
+        "tools_count": tools_count,
+        "active_sessions": st.mcp.active_session_count(),
+        "config": cfg.mcp.to_public_json(),
+        "arbitrator": arb,
+    }))
+}
+
+async fn api_mcp_update_settings(
+    State(st): State<Arc<ControlPlaneState>>,
+    Json(payload): Json<McpSettingsPayload>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let updated = st
+        .config_store
+        .update(|c| {
+            if let Some(v) = payload.enabled {
+                c.mcp.enabled = v;
+            }
+            if let Some(ref m) = payload.mode {
+                let low = m.trim().to_lowercase();
+                if matches!(low.as_str(), "hybrid" | "desktop-mcp" | "wechat") {
+                    c.mcp.mode = low;
+                }
+            }
+            if let Some(ref em) = payload.execution_mode {
+                let low = em.trim().to_lowercase();
+                if matches!(low.as_str(), "drive" | "background" | "guide" | "dry_run") {
+                    c.mcp.execution_mode = low;
+                }
+            }
+            if let Some(ttl) = payload.lease_ttl_secs {
+                c.mcp.lease_ttl_secs = ttl.clamp(10, 600);
+            }
+            if let Some(v) = payload.human_takeover_pause {
+                c.mcp.human_takeover_pause = v;
+            }
+            if let Some(v) = payload.privacy_mask_enabled {
+                c.mcp.privacy_mask_enabled = v;
+            }
+            if let Some(ref apps) = payload.privacy_masked_apps {
+                c.mcp.privacy_masked_apps = apps
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            if let Some(ref sp) = payload.shell_policy {
+                let low = sp.trim().to_lowercase();
+                if matches!(low.as_str(), "strict_landlock" | "container_bash") {
+                    c.mcp.shell_policy = low;
+                }
+            }
+            if let Some(v) = payload.confirm_high_risk {
+                c.mcp.confirm_high_risk = v;
+            }
+            if let Some(me) = payload.default_max_edge {
+                c.mcp.default_max_edge = if me == 0 { 0 } else { me.clamp(640, 2560) };
+            }
+            if let Some(ref fmt) = payload.default_image_format {
+                let low = fmt.trim().to_lowercase();
+                if matches!(low.as_str(), "jpeg" | "png") {
+                    c.mcp.default_image_format = low;
+                }
+            }
+        })
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "config": updated.mcp.to_public_json(),
+    })))
+}
+
+async fn api_mcp_rotate_token(
+    State(st): State<Arc<ControlPlaneState>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let updated = st
+        .config_store
+        .update(|c| {
+            let raw = uuid::Uuid::new_v4().simple().to_string();
+            c.mcp.auth_token = format!("mochi_mcp_{raw}");
+        })
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "auth_token": updated.mcp.auth_token,
+        "config": updated.mcp.to_public_json(),
+    })))
+}
+
+async fn api_mcp_emergency_stop(State(st): State<Arc<ControlPlaneState>>) -> Json<Value> {
+    st.mcp.arbitrator.trigger_emergency_stop();
+    yuzu_desktop::release_all_modifiers().await;
+    st.memory.add_trace_event(
+        "mcp",
+        "estop",
+        "warn",
+        "mcp_safety",
+        "OS MCP",
+        "控制台已触发一键急停：所有外部 MCP 写操作已硬拦截，修饰键已强制释放",
+        "{}",
+    );
+    Json(json!({
+        "ok": true,
+        "arbitrator": st.mcp.arbitrator.status_snapshot(),
+    }))
+}
+
+async fn api_mcp_emergency_clear(State(st): State<Arc<ControlPlaneState>>) -> Json<Value> {
+    st.mcp.arbitrator.clear_emergency_stop();
+    st.memory.add_trace_event(
+        "mcp",
+        "estop",
+        "info",
+        "mcp_safety",
+        "OS MCP",
+        "控制台已人工解除 MCP 急停状态",
+        "{}",
+    );
+    Json(json!({
+        "ok": true,
+        "arbitrator": st.mcp.arbitrator.status_snapshot(),
+    }))
+}
+
+async fn api_mcp_release_lease(State(st): State<Arc<ControlPlaneState>>) -> Json<Value> {
+    st.mcp.arbitrator.release_lease();
+    Json(json!({
+        "ok": true,
+        "arbitrator": st.mcp.arbitrator.status_snapshot(),
+    }))
 }

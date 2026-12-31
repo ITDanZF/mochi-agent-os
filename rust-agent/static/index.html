@@ -913,6 +913,10 @@
         <button type="button" class="nav-btn" data-view="sandbox">
           <span>实时技能试聊</span>
         </button>
+        <button type="button" class="nav-btn" data-view="mcp">
+          <span>通用 OS MCP</span>
+          <span class="nav-count" id="navMcpBadge">19</span>
+        </button>
       </nav>
 
       <div class="sidebar-footer">
@@ -1114,6 +1118,114 @@
             </div>
           </div>
         </section>
+
+        <!-- View 5: General-Purpose Container OS MCP Control Center -->
+        <section class="view" id="view-mcp">
+          <div class="stack">
+            <div class="card">
+              <div class="card-hd">
+                <div>
+                  <h2>桌面接管状态与急停总闸</h2>
+                  <p>Streamable HTTP MCP（2025-03-26）· 让任意外置大模型安全拥有本容器的眼睛、手与工具箱</p>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                  <span class="status-dot ok" id="mcpStateDot">检查中</span>
+                  <button type="button" class="btn btn-sm" id="btnMcpRelease">归还桌面租约</button>
+                  <button type="button" class="btn btn-sm btn-danger-solid" id="btnMcpEstop">一键急停 MCP</button>
+                </div>
+              </div>
+              <div class="card-bd">
+                <div class="settings-grid">
+                  <div class="field">
+                    <label>容器运行形态（MOCHI_MODE）</label>
+                    <div class="segmented" id="mcpModeGroup">
+                      <button type="button" class="seg-btn" data-val="hybrid">双栖 Hybrid</button>
+                      <button type="button" class="seg-btn" data-val="desktop-mcp">纯桌面 MCP</button>
+                      <button type="button" class="seg-btn" data-val="wechat">仅微信（停用）</button>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label>执行自治级别（借鉴 Freefall）</label>
+                    <div class="segmented" id="mcpExecGroup">
+                      <button type="button" class="seg-btn" data-val="drive">Drive 操控</button>
+                      <button type="button" class="seg-btn" data-val="background">Background</button>
+                      <button type="button" class="seg-btn" data-val="guide">Guide 标注</button>
+                      <button type="button" class="seg-btn" data-val="dry_run">Dry-run 演练</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="settings-grid" style="margin-top:14px;">
+                  <label class="sys-card" style="cursor:pointer;">
+                    <div class="sys-row">
+                      <strong>微信隐私视野遮罩（Private Mode）</strong>
+                      <input type="checkbox" id="mcpPrivacyMask" />
+                    </div>
+                    <span class="hint">开启后：外置模型截屏时自动涂黑微信窗口，且点击落入微信区域直接硬拦截。</span>
+                  </label>
+                  <label class="sys-card" style="cursor:pointer;">
+                    <div class="sys-row">
+                      <strong>人类动鼠标自动让权暂停</strong>
+                      <input type="checkbox" id="mcpHumanPause" />
+                    </div>
+                    <span class="hint">开启后：检测到你在 18767 桌面移动鼠标 >24px，MCP 自动暂停 15 秒绝不抢鼠标。</span>
+                  </label>
+                </div>
+
+                <div class="settings-grid" style="margin-top:14px;">
+                  <div class="field">
+                    <label for="mcpShellPolicy">Shell 沙箱安全档位（始终 env_clear 屏蔽凭据）</label>
+                    <select class="select" id="mcpShellPolicy">
+                      <option value="strict_landlock">strict_landlock（推荐：工作区白名单命令 + Landlock 隔离）</option>
+                      <option value="container_bash">container_bash（受控容器常规命令，仍硬拦截凭据与破坏指令）</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="mcpMaxEdge">截图默认缩放长边（防大模型坐标漂移）</label>
+                    <select class="select" id="mcpMaxEdge">
+                      <option value="1280">1280px（推荐平衡）</option>
+                      <option value="1024">1024px（极速省 Token）</option>
+                      <option value="1920">1920px（高清细节）</option>
+                      <option value="0">0（原始分辨率）</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-hd">
+                <div>
+                  <h2>外置客户端一键接入（Claude Code / Cursor / Antigravity）</h2>
+                  <p>支持原生 Streamable HTTP；仅支持 stdio 的旧客户端可使用仓库 <code>scripts/mcp_stdio_bridge.py</code></p>
+                </div>
+                <div style="display:flex;gap:8px;">
+                  <button type="button" class="btn btn-sm" id="btnMcpCopyCfg">复制 JSON 配置</button>
+                  <button type="button" class="btn btn-sm" id="btnMcpRotateToken">重置 Token</button>
+                </div>
+              </div>
+              <div class="card-bd">
+                <div class="form-2col">
+                  <div class="field">
+                    <label>MCP Endpoint URL</label>
+                    <input class="input" id="mcpEndpointUrl" type="text" readonly />
+                  </div>
+                  <div class="field">
+                    <label>Bearer Token（已自动持久化）</label>
+                    <div style="display:flex;gap:6px;">
+                      <input class="input" id="mcpAuthToken" type="text" readonly />
+                      <button type="button" class="btn btn-sm" id="btnMcpCopyToken">复制</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="field" style="margin-top:12px;">
+                  <label>可直接粘贴到 <code>mcp.json</code> 的配置片段</label>
+                  <pre id="mcpConfigSnippet" style="margin:0;padding:12px;background:var(--surface-subtle);border:1px solid var(--border);border-radius:8px;font-size:12px;overflow:auto;user-select:all;"></pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
       </main>
     </div>
   </div>
@@ -1276,6 +1388,7 @@
       models: ['模型与混合路由', 'Helium 轻快主力 + Neon 难题兜底，支持自省升档与无锁热切换'],
       logs: ['实时监控日志', '全链路追踪：检测新消息 → 白名单与触发 → Skill 与 Neon 定级 → 实时生成 → 人设质检 → 核验发送'],
       sandbox: ['实时技能试聊', '不操作微信窗口，直接验证当前模型、难度路由与 Skill 回复质量'],
+      mcp: ['通用 OS MCP 控制中心', '将隔离容器开放为标准 Streamable HTTP MCP：眼睛、手、工具箱、隐私遮罩与急停保护'],
     };
 
     function switchView(next) {
@@ -1290,6 +1403,9 @@
       if (next === 'logs') {
         renderLogs();
         loadLogs(App.logs.length > 0);
+      }
+      if (next === 'mcp') {
+        loadMcpStatus();
       }
     }
 
@@ -2072,6 +2188,8 @@
       driver_send: '⑥ 核验发送',
       whitelist: '白名单配置',
       model: '模型配置',
+      mcp_tool: 'OS MCP 工具',
+      mcp_safety: 'MCP 安全急停',
     };
 
     function shortTime(ts) {
@@ -2306,6 +2424,139 @@
       }
     });
 
+    /* ---------------- OS MCP Control Center ---------------- */
+    App.mcpData = null;
+
+    function renderMcpStatus(data) {
+      if (!data || !data.config) return;
+      App.mcpData = data;
+      const cfg = data.config;
+      const arb = data.arbitrator || {};
+      const dot = document.getElementById('mcpStateDot');
+      const estopBtn = document.getElementById('btnMcpEstop');
+      const badge = document.getElementById('navMcpBadge');
+      badge.textContent = arb.emergency_stopped ? '急停' : (arb.state === 'mcp_active' ? '接管中' : String(data.tools_count || 19));
+
+      if (arb.emergency_stopped) {
+        dot.className = 'status-dot err';
+        dot.textContent = '已急停（禁止写入）';
+        estopBtn.className = 'btn btn-sm btn-primary';
+        estopBtn.textContent = '解除急停';
+      } else if (arb.human_paused) {
+        dot.className = 'status-dot warn';
+        dot.textContent = `人类接管暂停（剩余 ${arb.human_pause_remaining_secs || 0}s）`;
+        estopBtn.className = 'btn btn-sm btn-danger-solid';
+        estopBtn.textContent = '一键急停 MCP';
+      } else if (arb.state === 'mcp_active') {
+        dot.className = 'status-dot warn';
+        dot.textContent = `MCP 接管中（租约剩余 ${arb.lease_remaining_secs || 0}s）`;
+        estopBtn.className = 'btn btn-sm btn-danger-solid';
+        estopBtn.textContent = '一键急停 MCP';
+      } else {
+        dot.className = 'status-dot ok';
+        dot.textContent = cfg.mode === 'desktop-mcp' ? '就绪（纯桌面 MCP）' : (cfg.mode === 'wechat' ? '已停用（仅微信）' : '空闲（微信值守中）');
+        estopBtn.className = 'btn btn-sm btn-danger-solid';
+        estopBtn.textContent = '一键急停 MCP';
+      }
+
+      document.querySelectorAll('#mcpModeGroup .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === cfg.mode));
+      document.querySelectorAll('#mcpExecGroup .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === cfg.execution_mode));
+      document.getElementById('mcpPrivacyMask').checked = cfg.privacy_mask_enabled !== false;
+      document.getElementById('mcpHumanPause').checked = cfg.human_takeover_pause !== false;
+      document.getElementById('mcpShellPolicy').value = cfg.shell_policy || 'strict_landlock';
+      document.getElementById('mcpMaxEdge').value = String(cfg.default_max_edge ?? 1280);
+
+      const endpoint = data.endpoint || `${location.origin}/mcp`;
+      const token = cfg.auth_token || '';
+      document.getElementById('mcpEndpointUrl').value = endpoint;
+      document.getElementById('mcpAuthToken').value = token;
+      const snippet = JSON.stringify({
+        mcpServers: {
+          'mochi-desktop': {
+            url: endpoint,
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        },
+      }, null, 2);
+      document.getElementById('mcpConfigSnippet').textContent = snippet;
+    }
+
+    async function loadMcpStatus() {
+      try {
+        const data = await api('/api/mcp/status');
+        renderMcpStatus(data);
+      } catch (_) {}
+    }
+
+    async function saveMcpPatch(patch, okMsg) {
+      try {
+        await api('/api/mcp/settings', { method: 'PUT', body: JSON.stringify(patch) });
+        await loadMcpStatus();
+        if (okMsg) toast(okMsg, 'ok');
+      } catch (err) {
+        toast(`更新 MCP 设置失败：${err.message}`, 'err');
+      }
+    }
+
+    document.querySelectorAll('#mcpModeGroup .seg-btn').forEach(b => {
+      b.addEventListener('click', () => saveMcpPatch({ mode: b.dataset.val, enabled: b.dataset.val !== 'wechat' }, `已切换容器形态：${b.dataset.val}`));
+    });
+    document.querySelectorAll('#mcpExecGroup .seg-btn').forEach(b => {
+      b.addEventListener('click', () => saveMcpPatch({ execution_mode: b.dataset.val }, `已切换执行自治模式：${b.dataset.val}`));
+    });
+    document.getElementById('mcpPrivacyMask').addEventListener('change', (e) => {
+      saveMcpPatch({ privacy_mask_enabled: e.target.checked }, e.target.checked ? '已开启微信隐私视野遮罩' : '已关闭微信隐私遮罩（外部模型可看见微信）');
+    });
+    document.getElementById('mcpHumanPause').addEventListener('change', (e) => {
+      saveMcpPatch({ human_takeover_pause: e.target.checked }, e.target.checked ? '已开启人类动鼠标自动让权' : '已关闭人类动鼠标自动让权');
+    });
+    document.getElementById('mcpShellPolicy').addEventListener('change', (e) => {
+      saveMcpPatch({ shell_policy: e.target.value }, `Shell 档位已切换为 ${e.target.value}`);
+    });
+    document.getElementById('mcpMaxEdge').addEventListener('change', (e) => {
+      saveMcpPatch({ default_max_edge: Number(e.target.value) }, `默认截图长边已设为 ${e.target.value}px`);
+    });
+    document.getElementById('btnMcpEstop').addEventListener('click', async () => {
+      const stopped = App.mcpData && App.mcpData.arbitrator && App.mcpData.arbitrator.emergency_stopped;
+      try {
+        await api(stopped ? '/api/mcp/emergency-clear' : '/api/mcp/emergency-stop', { method: 'POST' });
+        await loadMcpStatus();
+        toast(stopped ? '已解除 MCP 急停状态' : '已触发 MCP 一键急停，所有写操作已阻断', stopped ? 'ok' : 'err');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+    document.getElementById('btnMcpRelease').addEventListener('click', async () => {
+      try {
+        await api('/api/mcp/lease/release', { method: 'POST' });
+        await loadMcpStatus();
+        toast('已归还桌面租约并恢复微信值守', 'ok');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+    document.getElementById('btnMcpRotateToken').addEventListener('click', async () => {
+      try {
+        await api('/api/mcp/token/rotate', { method: 'POST' });
+        await loadMcpStatus();
+        toast('已重新生成 MCP Bearer Token，请更新外置客户端配置', 'ok');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+    document.getElementById('btnMcpCopyToken').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(document.getElementById('mcpAuthToken').value);
+        toast('Bearer Token 已复制', 'ok');
+      } catch (_) { toast('请手动选中复制', 'err'); }
+    });
+    document.getElementById('btnMcpCopyCfg').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(document.getElementById('mcpConfigSnippet').textContent);
+        toast('MCP JSON 接入配置已复制', 'ok');
+      } catch (_) { toast('请手动选中复制', 'err'); }
+    });
+
     /* ---------------- Adaptive WeChat Window Fit & Top Refresh ---------------- */
     document.getElementById('btnFitWindow').addEventListener('click', async () => {
       const btn = document.getElementById('btnFitWindow');
@@ -2331,6 +2582,7 @@
         await loadWhitelist();
         await loadModels(App.view === 'models');
         await loadLogs(false);
+        await loadMcpStatus();
         toast('状态已刷新', 'ok');
       } finally {
         btn.disabled = false;
@@ -2353,10 +2605,11 @@
     }
 
     (async function boot() {
-      await Promise.all([loadWhitelist(), loadModels(false), loadLogs(false)]);
+      await Promise.all([loadWhitelist(), loadModels(false), loadLogs(false), loadMcpStatus()]);
       setInterval(pollLightweightHealth, 8000);
       setInterval(() => {
         if (App.logAutoFollow) loadLogs(true);
+        if (App.view === 'mcp') loadMcpStatus();
       }, 2000);
     })();
   </script>

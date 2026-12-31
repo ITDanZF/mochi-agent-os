@@ -13,6 +13,8 @@ yuzu-models = { path = "../yuzu-models" }
 yuzu-memory = { path = "../yuzu-memory" }
 yuzu-skills = { path = "../yuzu-skills" }
 yuzu-sandbox = { path = "../yuzu-sandbox" }
+yuzu-desktop = { path = "../yuzu-desktop" }
+yuzu-mcp = { path = "../yuzu-mcp" }
 yuzu-channel-wechat = { path = "../yuzu-channel-wechat" }
 yuzu-control-plane = { path = "../yuzu-control-plane" }
 tokio.workspace = true

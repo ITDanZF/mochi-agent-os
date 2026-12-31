@@ -355,6 +355,106 @@ impl Default for VoiceConfig {
     }
 }
 
+/// Configuration for the general-purpose Container OS MCP Server (`/mcp`, Streamable HTTP).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Container runtime mode: `"hybrid"` | `"desktop-mcp"` | `"wechat"`.
+    #[serde(default = "default_mcp_mode")]
+    pub mode: String,
+    /// Freefall-inspired autonomy mode: `"drive"` | `"background"` | `"guide"` | `"dry_run"`.
+    #[serde(default = "default_mcp_exec_mode")]
+    pub execution_mode: String,
+    /// Bearer token required on `/mcp` requests (auto-generated on first boot if empty).
+    #[serde(default)]
+    pub auth_token: String,
+    /// DesktopLease TTL in seconds before automatically returning control to WeChat in hybrid mode.
+    #[serde(default = "default_mcp_lease_ttl")]
+    pub lease_ttl_secs: u64,
+    /// Pause MCP GUI execution automatically if human moves the mouse (>24px) in Selkies desktop.
+    #[serde(default = "default_true")]
+    pub human_takeover_pause: bool,
+    /// Mask blacklisted privacy windows (default WeChat) in screenshots and block clicks inside them.
+    #[serde(default = "default_true")]
+    pub privacy_mask_enabled: bool,
+    #[serde(default = "default_privacy_masked_apps")]
+    pub privacy_masked_apps: Vec<String>,
+    /// Shell sandbox level: `"strict_landlock"` (default) | `"container_bash"`.
+    #[serde(default = "default_mcp_shell_policy")]
+    pub shell_policy: String,
+    /// Require human confirmation in console for high-risk actions.
+    #[serde(default = "default_true")]
+    pub confirm_high_risk: bool,
+    /// Default max screenshot long edge in pixels (`1280` prevents silent API downscale drift).
+    #[serde(default = "default_mcp_max_edge")]
+    pub default_max_edge: u32,
+    /// Default screenshot encoding: `"jpeg"` or `"png"`.
+    #[serde(default = "default_mcp_image_format")]
+    pub default_image_format: String,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: default_mcp_mode(),
+            execution_mode: default_mcp_exec_mode(),
+            auth_token: String::new(),
+            lease_ttl_secs: default_mcp_lease_ttl(),
+            human_takeover_pause: true,
+            privacy_mask_enabled: true,
+            privacy_masked_apps: default_privacy_masked_apps(),
+            shell_policy: default_mcp_shell_policy(),
+            confirm_high_risk: true,
+            default_max_edge: default_mcp_max_edge(),
+            default_image_format: default_mcp_image_format(),
+        }
+    }
+}
+
+impl McpConfig {
+    pub fn ensure_auth_token(&mut self) {
+        if self.auth_token.trim().is_empty() {
+            let raw = uuid::Uuid::new_v4().simple().to_string();
+            self.auth_token = format!("mochi_mcp_{raw}");
+        }
+    }
+
+    pub fn effective_mode(&self) -> String {
+        if let Ok(env_mode) = std::env::var("MOCHI_MODE") {
+            let m = env_mode.trim().to_lowercase();
+            if matches!(m.as_str(), "hybrid" | "desktop-mcp" | "wechat") {
+                return m;
+            }
+        }
+        let m = self.mode.trim().to_lowercase();
+        if matches!(m.as_str(), "hybrid" | "desktop-mcp" | "wechat") {
+            m
+        } else {
+            "hybrid".into()
+        }
+    }
+
+    pub fn to_public_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.enabled,
+            "mode": self.effective_mode(),
+            "execution_mode": self.execution_mode,
+            "auth_token": self.auth_token,
+            "auth_token_masked": mask_secret(&self.auth_token),
+            "lease_ttl_secs": self.lease_ttl_secs,
+            "human_takeover_pause": self.human_takeover_pause,
+            "privacy_mask_enabled": self.privacy_mask_enabled,
+            "privacy_masked_apps": self.privacy_masked_apps,
+            "shell_policy": self.shell_policy,
+            "confirm_high_risk": self.confirm_high_risk,
+            "default_max_edge": self.default_max_edge,
+            "default_image_format": self.default_image_format,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
     #[serde(default = "default_host")]
@@ -395,6 +495,8 @@ pub struct AgentConfig {
     pub llm: LlmConfig,
     #[serde(default)]
     pub voice: VoiceConfig,
+    #[serde(default)]
+    pub mcp: McpConfig,
     #[serde(default = "default_targets")]
     pub targets: Vec<MonitorTarget>,
 }
@@ -421,6 +523,7 @@ impl Default for AgentConfig {
             ui_geometry: UiGeometryConfig::default(),
             llm: LlmConfig::default(),
             voice: VoiceConfig::default(),
+            mcp: McpConfig::default(),
             targets: default_targets(),
         }
     }
@@ -442,6 +545,7 @@ impl ConfigStore {
             AgentConfig::default()
         };
         cfg.llm.ensure_all_profiles();
+        cfg.mcp.ensure_auth_token();
         if cfg.owner_channels.is_empty() {
             cfg.owner_channels = default_owner_channels();
         }
@@ -465,6 +569,7 @@ impl ConfigStore {
             let mut guard = self.inner.write().expect("config lock poisoned");
             f(&mut guard);
             guard.llm.ensure_all_profiles();
+            guard.mcp.ensure_auth_token();
             guard.clone()
         };
         self.persist_snapshot(&snapshot)?;
@@ -520,6 +625,13 @@ fn default_edge_voice() -> String { "zh-CN-XiaoyiNeural".into() }
 fn default_voice_max_chars() -> usize { 80 }
 fn default_voice_summary_chars() -> usize { 60 }
 fn default_voice_timeout() -> u64 { 10 }
+fn default_mcp_mode() -> String { "hybrid".into() }
+fn default_mcp_exec_mode() -> String { "drive".into() }
+fn default_mcp_lease_ttl() -> u64 { 60 }
+fn default_privacy_masked_apps() -> Vec<String> { vec!["wechat".into(), "weixin".into()] }
+fn default_mcp_shell_policy() -> String { "strict_landlock".into() }
+fn default_mcp_max_edge() -> u32 { 1280 }
+fn default_mcp_image_format() -> String { "jpeg".into() }
 fn default_global_mode() -> String { "draft".into() }
 fn default_heartbeat_minutes() -> u64 { 15 }
 fn default_owner_channels() -> Vec<String> { vec!["文件传输助手".into()] }

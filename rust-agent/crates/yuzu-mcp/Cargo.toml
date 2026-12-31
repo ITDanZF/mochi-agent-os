@@ -1,0 +1,21 @@
+[package]
+name = "yuzu-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+yuzu-core = { path = "../yuzu-core" }
+yuzu-desktop = { path = "../yuzu-desktop" }
+yuzu-memory = { path = "../yuzu-memory" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+image.workspace = true
+base64.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"

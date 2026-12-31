@@ -2690,41 +2690,48 @@ async fn driver_poll_loop(
             route_canonical_event(&state, &latest_cfg, &dispatcher, insp_ev).await;
         }
 
-        for driver in &drivers {
-            let cid = driver.channel_id().to_string();
+        let mochi_mode = cfg.mcp.effective_mode();
+        if mochi_mode == "desktop-mcp" {
+            *state.agent_state.write().expect("agent_state lock") = "DESKTOP_MCP_ONLY".into();
+        } else if state.mcp.arbitrator.is_mcp_holding_desktop() {
+            *state.agent_state.write().expect("agent_state lock") = "PAUSED_BY_MCP".into();
+        } else {
+            for driver in &drivers {
+                let cid = driver.channel_id().to_string();
 
-            // Strict whitelist synchronization per channel
-            let allowed: Vec<String> = cfg
-                .targets
-                .iter()
-                .filter(|t| t.enabled && (t.channel_id.is_empty() || t.channel_id == cid))
-                .map(|t| t.name.clone())
-                .collect();
-            driver.sync_whitelist(allowed);
+                // Strict whitelist synchronization per channel
+                let allowed: Vec<String> = cfg
+                    .targets
+                    .iter()
+                    .filter(|t| t.enabled && (t.channel_id.is_empty() || t.channel_id == cid))
+                    .map(|t| t.name.clone())
+                    .collect();
+                driver.sync_whitelist(allowed);
 
-            match driver.poll_events().await {
-                Ok(events) => {
-                    state.poll_count.fetch_add(1, Ordering::Relaxed);
-                    let health = driver.health().await;
-                    let next_agent_state = match health.status {
-                        DriverStatus::Ready => "RUNNING",
-                        DriverStatus::LoginRequired => "WAITING_LOGIN",
-                        DriverStatus::NotRunning => "WAITING_DRIVER",
-                        DriverStatus::Error => "DRIVER_ERROR",
-                    };
-                    state
-                        .drivers
-                        .write()
-                        .expect("drivers lock")
-                        .insert(cid.clone(), health);
-                    *state.agent_state.write().expect("agent_state lock") = next_agent_state.into();
+                match driver.poll_events().await {
+                    Ok(events) => {
+                        state.poll_count.fetch_add(1, Ordering::Relaxed);
+                        let health = driver.health().await;
+                        let next_agent_state = match health.status {
+                            DriverStatus::Ready => "RUNNING",
+                            DriverStatus::LoginRequired => "WAITING_LOGIN",
+                            DriverStatus::NotRunning => "WAITING_DRIVER",
+                            DriverStatus::Error => "DRIVER_ERROR",
+                        };
+                        state
+                            .drivers
+                            .write()
+                            .expect("drivers lock")
+                            .insert(cid.clone(), health);
+                        *state.agent_state.write().expect("agent_state lock") = next_agent_state.into();
 
-                    for ev in events {
-                        route_canonical_event(&state, &cfg, &dispatcher, ev).await;
+                        for ev in events {
+                            route_canonical_event(&state, &cfg, &dispatcher, ev).await;
+                        }
                     }
-                }
-                Err(e) => {
-                    warn!(channel = %cid, error = %e, "driver poll error");
+                    Err(e) => {
+                        warn!(channel = %cid, error = %e, "driver poll error");
+                    }
                 }
             }
         }
@@ -3001,6 +3008,14 @@ async fn main() -> Result<()> {
     ]);
     let avatar_path = avatar_candidates.into_iter().find(|p| p.exists());
 
+    let arbitrator = Arc::new(yuzu_desktop::DesktopArbitrator::new());
+    let mcp_runtime = Arc::new(yuzu_mcp::McpRuntime::new(
+        config_store.clone(),
+        memory.clone(),
+        arbitrator,
+        workspace_dir.clone(),
+    ));
+
     let state = Arc::new(ControlPlaneState {
         config_store: config_store.clone(),
         model_manager: model_manager.clone(),
@@ -3015,6 +3030,7 @@ async fn main() -> Result<()> {
         drivers: RwLock::new(initial_health),
         driver_handles: RwLock::new(driver_handles_map),
         agent_state: RwLock::new("STARTING".into()),
+        mcp: mcp_runtime,
     });
 
     let cancel = CancellationToken::new();

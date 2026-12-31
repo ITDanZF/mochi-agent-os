@@ -12,7 +12,7 @@ pub use channel::{
 };
 pub use config::{
     default_profile_for, default_profiles, mask_secret, AgentConfig, ConfigStore, LlmConfig,
-    ModelProfile, MonitorTarget, UiGeometryConfig, PROVIDER_ORDER,
+    McpConfig, ModelProfile, MonitorTarget, UiGeometryConfig, PROVIDER_ORDER,
 };
 pub use context::{
     CompiledPrompt, ContextCompiler, MemorySnapshot, OffloadResult, VoiceCapabilityContext,

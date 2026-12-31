@@ -1106,6 +1106,89 @@ impl DriverRuntimeInner {
                     }
                 }
             }
+
+            // Stage 2b: Targeted Per-Bubble OCR Rescue for Missed Short Left Bubbles
+            let last_right_top_rescue = messages
+                .iter()
+                .filter(|m| m.side == "right" && !m.text.trim().is_empty())
+                .map(|m| m.top)
+                .fold(-1.0_f32, f32::max);
+            let mut rescued_any = false;
+            for tb in mask_stats
+                .text_bubbles
+                .iter()
+                .filter(|b| b.side == "left" && (b.rect.1 as f32) > last_right_top_rescue)
+            {
+                let (bx, by, bw, bh) = tb.rect;
+                if bw < 24 || bh < 16 {
+                    continue;
+                }
+                let is_visual_voice = visual_voices.iter().any(|v| {
+                    v.side == "left"
+                        && (v.rect.1 as i32 - by as i32).abs() <= 18
+                        && (v.rect.0 as i32 - bx as i32).abs() <= 24
+                });
+                if is_visual_voice {
+                    continue;
+                }
+                let already_covered = messages.iter().any(|m| {
+                    m.side == "left"
+                        && !m.text.trim().is_empty()
+                        && m.top >= (by as f32) - 10.0
+                        && m.top <= (by + bh) as f32 + 10.0
+                });
+                if already_covered {
+                    continue;
+                }
+                let cx = bx.saturating_sub(4);
+                let cy = by.saturating_sub(4);
+                let cw = (bw + 8).min(msg_w.saturating_sub(cx)).max(16);
+                let ch = (bh + 8).min(msg_h.saturating_sub(cy)).max(16);
+                let bubble_crop = msg_img.crop_imm(cx, cy, cw, ch);
+                if let Ok(sub_lines) = self.ocr.recognize(&bubble_crop).await {
+                    let mut parts = Vec::new();
+                    let mut best_score = 0.0_f32;
+                    for sl in sub_lines {
+                        let t = sl.text.trim();
+                        if t.is_empty() || parse_voice_bubble_seconds(t).is_some() {
+                            continue;
+                        }
+                        if t.contains("语音未能转换") || t.contains("未能转换") {
+                            continue;
+                        }
+                        best_score = best_score.max(sl.score);
+                        parts.push(t.to_string());
+                    }
+                    let joined = parts.join(" ").trim().to_string();
+                    if !joined.is_empty() {
+                        info!(
+                            target = %title,
+                            rect = %format!("{bx},{by},{bw}x{bh}"),
+                            text = %joined,
+                            score = best_score,
+                            "rescued missed short left bubble via targeted per-bubble OCR"
+                        );
+                        messages.push(ChatMessage {
+                            side: "left".into(),
+                            text: joined,
+                            score: best_score,
+                            top: by as f32 + 8.0,
+                            image_path: None,
+                            media_dhash: None,
+                            file_path: None,
+                            file_name: None,
+                            file_ext: None,
+                            is_voice_transcript: false,
+                            link_url: None,
+                            link_title: None,
+                        });
+                        rescued_any = true;
+                    }
+                }
+            }
+            if rescued_any {
+                messages.sort_by(|a, b| a.top.partial_cmp(&b.top).unwrap_or(std::cmp::Ordering::Equal));
+            }
         }
 
         // Stage 1 Document Ingestion: detect newly downloaded WeChat files in `/config/xwechat_files/*/msg/file/`
