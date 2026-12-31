@@ -704,21 +704,19 @@ pub fn mask_non_text_bubbles(img: &DynamicImage) -> (DynamicImage, BubbleMaskSta
         let colorful_ratio = colorful_cnt as f32 / area as f32;
         let bright_ratio = bright_cnt as f32 / area as f32;
 
-        // Genuine text bubble criteria:
-        // - Minimum bubble size (>= 12x7 in 2x2 cells = 24x14px, so scrolled half-bubbles still pass)
-        // - Either a WeChat green outgoing bubble (right_ratio >= 0.35), OR
-        //   a neutral left text bubble (left_ratio >= 0.35, low color saturation, not a white-bg meme/photo)
-        let is_valid_bubble = bw >= 10
-            && bh >= 6
-            && (right_ratio >= 0.35
-                || (left_ratio >= 0.35
-                    && colorful_ratio <= 0.18
-                    && (!is_dark || bright_ratio <= 0.38)));
-
         let px_x = ((min_x as u32) * 2).min(w.saturating_sub(1));
         let px_y = ((min_y as u32) * 2).min(h.saturating_sub(1));
         let px_w = ((bw as u32) * 2).min(w.saturating_sub(px_x));
         let px_h = ((bh as u32) * 2).min(h.saturating_sub(px_y));
+
+        let is_left_edge = px_x <= 48 && (px_x as f32 / w.max(1) as f32) <= 0.22;
+        let is_valid_bubble = bw >= 10
+            && bh >= 6
+            && (right_ratio >= 0.35
+                || (is_left_edge
+                    && left_ratio >= 0.35
+                    && colorful_ratio <= 0.18
+                    && (!is_dark || bright_ratio <= 0.38)));
 
         if is_valid_bubble {
             stats.kept_text_bubbles += 1;
@@ -1376,6 +1374,25 @@ mod tests {
         assert_eq!(stats.text_bubbles[0].side, "right");
         assert_eq!(stats.text_bubbles[1].side, "left");
         assert!(stats.text_bubbles[1].rect.1 >= 588 && stats.text_bubbles[1].rect.1 <= 592);
+    }
+
+    #[test]
+    fn right_side_gray_meme_caption_pill_is_never_classified_as_left_text_bubble() {
+        let mut rgb = RgbImage::from_pixel(560, 400, Rgb([30, 30, 31]));
+        for y in 220..250 {
+            for x in 420..490 {
+                rgb.put_pixel(x, y, Rgb([48, 48, 49]));
+            }
+        }
+        for y in 300..336 {
+            for x in 10..80 {
+                rgb.put_pixel(x, y, Rgb([44, 44, 45]));
+            }
+        }
+        let (_, stats) = mask_non_text_bubbles(&DynamicImage::ImageRgb8(rgb));
+        assert_eq!(stats.text_bubbles.len(), 1);
+        assert_eq!(stats.text_bubbles[0].side, "left");
+        assert!(stats.text_bubbles[0].rect.0 <= 12);
     }
 
     #[test]

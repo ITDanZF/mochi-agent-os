@@ -1131,7 +1131,14 @@ impl DriverRuntimeInner {
                 .filter(|b| b.side == "left" && (b.rect.1 as f32) > last_right_top_rescue)
             {
                 let (bx, by, bw, bh) = tb.rect;
-                if bw < 24 || bh < 16 {
+                if bw < 24 || bh < 16 || bx > 48 {
+                    continue;
+                }
+                let overlaps_media_obj = mask_stats.media_objects.iter().any(|m| {
+                    let (mx, my, mw, mh) = m.rect;
+                    bx + bw + 8 >= mx && bx <= mx + mw + 8 && by + bh + 8 >= my && by <= my + mh + 8
+                });
+                if overlaps_media_obj {
                     continue;
                 }
                 let is_visual_voice = visual_voices.iter().any(|v| {
