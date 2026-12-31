@@ -1,0 +1,8 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+# Proprietary Live2D Cubism Core runtime & sample models are fetched locally via scripts/fetch-live2d-assets.ps1
+# so the repository stays 100% MIT-clean.
+public/live2d-assets/
+*.local
