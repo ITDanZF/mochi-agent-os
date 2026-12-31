@@ -18,9 +18,10 @@ use tracing::{error, info, warn};
 use yuzu_channel_wechat::{generate_meme_card, WeChatDriver};
 use yuzu_control_plane::{build_router, ControlPlaneState};
 use yuzu_core::{
-    append_ai_tag, classify_tier, detect_sensitive_intent, parse_llm_reply_json,
-    trust::classify_trust_zone, ActionIntent, CanonicalEvent, ChannelDriver, ConfigStore,
-    ContextCompiler, DriverStatus, IncomingTurn, MonitorTarget, OwnerZone, PersonaEngine,
+    append_ai_tag, classify_tier, compute_reading_delay_ms, compute_typing_supplement_ms,
+    detect_sensitive_intent, parse_llm_reply_json, trust::classify_trust_zone, ActionIntent,
+    CanonicalEvent, ChannelDriver, ConfigStore, ContextCompiler, DriverStatus, IncomingTurn,
+    MonitorTarget, OwnerZone, PeerAiAssessment, PeerAiDisposition, PeerAiTracker, PersonaEngine,
     RouteTier, TrustContext, TrustZoneKind, UntrustedData, UntrustedZone, VoiceCapabilityContext,
 };
 use yuzu_memory::BrainMemoryStore;
@@ -372,6 +373,7 @@ struct LaneDispatcher {
     cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
     anti_loop: Arc<Mutex<AntiLoopGuard>>,
     expert_tracker: Arc<Mutex<ExpertModeTracker>>,
+    peer_ai_tracker: Arc<Mutex<PeerAiTracker>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
     requeue_tx: mpsc::UnboundedSender<CanonicalEvent>,
     cancel: CancellationToken,
@@ -393,6 +395,7 @@ impl LaneDispatcher {
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
             anti_loop: Arc::new(Mutex::new(AntiLoopGuard::default())),
             expert_tracker: Arc::new(Mutex::new(ExpertModeTracker::default())),
+            peer_ai_tracker: Arc::new(Mutex::new(PeerAiTracker::default())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             requeue_tx,
             cancel,
@@ -423,6 +426,7 @@ impl LaneDispatcher {
                 let cooldowns = self.cooldowns.clone();
                 let anti_loop = self.anti_loop.clone();
                 let expert_tracker = self.expert_tracker.clone();
+                let peer_ai_tracker = self.peer_ai_tracker.clone();
                 let in_flight = self.in_flight.clone();
                 let requeue_tx = self.requeue_tx.clone();
                 let cancel = self.cancel.clone();
@@ -543,7 +547,7 @@ impl LaneDispatcher {
                                 }
 
                                 if let Some(driver) = drivers.get(&merged.channel_id) {
-                                    handle_lane_event(&state, driver, &sandbox, &cooldowns, &anti_loop, &expert_tracker, &requeue_tx, merged).await;
+                                    handle_lane_event(&state, driver, &sandbox, &cooldowns, &anti_loop, &expert_tracker, &peer_ai_tracker, &requeue_tx, merged).await;
                                 } else {
                                     warn!(channel = %merged.channel_id, "no registered driver for lane event");
                                 }
@@ -610,6 +614,7 @@ async fn handle_lane_event(
     cooldowns: &Arc<Mutex<HashMap<String, Instant>>>,
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
     expert_tracker: &Arc<Mutex<ExpertModeTracker>>,
+    peer_ai_tracker: &Arc<Mutex<PeerAiTracker>>,
     requeue_tx: &mpsc::UnboundedSender<CanonicalEvent>,
     mut ev: LaneEvent,
 ) {
@@ -733,7 +738,7 @@ async fn handle_lane_event(
     match zone {
         TrustZoneKind::OwnerZone => {
             let ctx = TrustContext::<OwnerZone>::owner(&trace_id, &ev.channel_id, &ev.target.name, "owner");
-            handle_owner_zone_turn(&ctx, state, driver, sandbox, anti_loop, expert_tracker, requeue_tx, ev).await;
+            handle_owner_zone_turn(&ctx, state, driver, sandbox, anti_loop, expert_tracker, peer_ai_tracker, requeue_tx, ev).await;
         }
         TrustZoneKind::UntrustedZone => {
             // Anti-Loop Guard #2: 5-minute unprompted group reply cap (prevents bot-vs-bot loops)
@@ -798,7 +803,7 @@ async fn handle_lane_event(
                 &ev.target.name,
                 "peer",
             );
-            handle_untrusted_zone_turn(&ctx, state, driver, cooldowns, anti_loop, expert_tracker, ev).await;
+            handle_untrusted_zone_turn(&ctx, state, driver, cooldowns, anti_loop, expert_tracker, peer_ai_tracker, ev).await;
         }
     }
 }
@@ -811,6 +816,7 @@ async fn handle_owner_zone_turn(
     sandbox: &Arc<SandboxExecutor>,
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
     expert_tracker: &Arc<Mutex<ExpertModeTracker>>,
+    peer_ai_tracker: &Arc<Mutex<PeerAiTracker>>,
     requeue_tx: &mpsc::UnboundedSender<CanonicalEvent>,
     ev: LaneEvent,
 ) {
@@ -1139,6 +1145,34 @@ async fn handle_owner_zone_turn(
         return;
     }
 
+    if trimmed == "/ai-guard" || trimmed == "/ai-guard status" {
+        let lines = peer_ai_tracker
+            .lock()
+            .expect("peer_ai lock")
+            .status_lines(Instant::now());
+        let body = if lines.is_empty() {
+            format!("当前暂无对端 AI 识别或熔断记录 [{tag}]")
+        } else {
+            format!("对端 AI 识别与防互刷状态：\n{}\n[{tag}]", lines.join("\n"))
+        };
+        send_owner_reply(body).await;
+        return;
+    }
+
+    if let Some(reset_target) = trimmed.strip_prefix("/ai-guard reset ") {
+        let ok = peer_ai_tracker
+            .lock()
+            .expect("peer_ai lock")
+            .reset_session(reset_target);
+        let msg = if ok {
+            format!("已重置会话「{}」的对端 AI 怀疑计数与静默冷却 [{tag}]", reset_target.trim())
+        } else {
+            format!("未找到会话「{}」的对端 AI 记录 [{tag}]", reset_target.trim())
+        };
+        send_owner_reply(msg).await;
+        return;
+    }
+
     if let Some(cmd_line) = trimmed.strip_prefix("/exec ") {
         let mut parts = cmd_line.split_whitespace();
         if let Some(prog) = parts.next() {
@@ -1160,6 +1194,7 @@ async fn handle_owner_zone_turn(
         None,
         anti_loop,
         expert_tracker,
+        peer_ai_tracker,
         Some(requeue_tx),
         ev,
         true,
@@ -1176,6 +1211,7 @@ async fn handle_untrusted_zone_turn(
     cooldowns: &Arc<Mutex<HashMap<String, Instant>>>,
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
     expert_tracker: &Arc<Mutex<ExpertModeTracker>>,
+    peer_ai_tracker: &Arc<Mutex<PeerAiTracker>>,
     ev: LaneEvent,
 ) {
     if let Some(reason) = detect_sensitive_intent(&ev.text) {
@@ -1201,6 +1237,7 @@ async fn handle_untrusted_zone_turn(
         Some(cooldowns),
         anti_loop,
         expert_tracker,
+        peer_ai_tracker,
         None,
         ev,
         allow_send,
@@ -1273,6 +1310,7 @@ async fn run_live_skill_reply(
     cooldowns: Option<&Arc<Mutex<HashMap<String, Instant>>>>,
     anti_loop: &Arc<Mutex<AntiLoopGuard>>,
     expert_tracker: &Arc<Mutex<ExpertModeTracker>>,
+    peer_ai_tracker: &Arc<Mutex<PeerAiTracker>>,
     requeue_tx: Option<&mpsc::UnboundedSender<CanonicalEvent>>,
     ev: LaneEvent,
     allow_send: bool,
@@ -1281,6 +1319,120 @@ async fn run_live_skill_reply(
     let snap = state.model_manager.active_snapshot();
     let tid = &ev.trace_id;
     let cd_key = format!("{}::{}", ev.channel_id, ev.target.name);
+    let jitter_seed: u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as u64
+        ^ (ev.text.len() as u64).wrapping_mul(31);
+
+    // Human-like pacing & Peer AI Agent Guard (strictly UntrustedZone; OwnerZone is always exempt)
+    let peer_ai_assessment: Option<PeerAiAssessment> = if zone == TrustZoneKind::UntrustedZone {
+        let assess = peer_ai_tracker.lock().expect("peer_ai lock").evaluate_inbound(
+            &cd_key,
+            &ev.text,
+            &cfg.humanize,
+            Instant::now(),
+            jitter_seed,
+        );
+        match assess.disposition {
+            PeerAiDisposition::PausedCooldown { remaining_secs } => {
+                warn!(
+                    target = %ev.target.name,
+                    remaining_secs = remaining_secs,
+                    "peer AI cooldown active; skipping auto-reply"
+                );
+                state.memory.add_trace_event(
+                    &ev.channel_id,
+                    tid,
+                    "warn",
+                    "peer_ai_guard",
+                    &ev.target.name,
+                    &format!(
+                        "对端疑似 AI 处于自然收尾冷却静默期（剩余约 {} 分钟），已跳过自动回复",
+                        (remaining_secs + 59) / 60
+                    ),
+                    &serde_json::json!({
+                        "disposition": "paused_cooldown",
+                        "remaining_secs": remaining_secs,
+                        "total_score": assess.total_score,
+                    })
+                    .to_string(),
+                );
+                mark_all_seen(&state.memory, &ev);
+                return;
+            }
+            PeerAiDisposition::SuspectedBackoff {
+                turn_index,
+                extra_delay_secs,
+            } => {
+                state.memory.add_trace_event(
+                    &ev.channel_id,
+                    tid,
+                    "info",
+                    "peer_ai_guard",
+                    &ev.target.name,
+                    &format!(
+                        "识别到对端疑似 AI Agent（综合分 {}/100，第 {} 轮，阶梯降频 +{}s）：{}",
+                        assess.total_score,
+                        turn_index,
+                        extra_delay_secs,
+                        assess.reasons.join("；")
+                    ),
+                    &serde_json::json!({
+                        "disposition": "suspected_backoff",
+                        "turn_index": turn_index,
+                        "extra_delay_secs": extra_delay_secs,
+                        "total_score": assess.total_score,
+                        "text_score": assess.text_score,
+                        "tempo_score": assess.tempo_score,
+                        "llm_score": assess.llm_score,
+                        "reasons": assess.reasons,
+                    })
+                    .to_string(),
+                );
+                if extra_delay_secs > 0 {
+                    tokio::time::sleep(Duration::from_secs(extra_delay_secs)).await;
+                }
+            }
+            PeerAiDisposition::GracefulWrapUp { extra_delay_secs } => {
+                state.memory.add_trace_event(
+                    &ev.channel_id,
+                    tid,
+                    "warn",
+                    "peer_ai_guard",
+                    &ev.target.name,
+                    &format!(
+                        "对端疑似 AI 连续互动达上限（综合分 {}/100），等待 {}s 后发送自然收尾语并静默 {} 分钟",
+                        assess.total_score, extra_delay_secs, cfg.humanize.peer_ai_cooldown_minutes
+                    ),
+                    &serde_json::json!({
+                        "disposition": "graceful_wrap_up",
+                        "extra_delay_secs": extra_delay_secs,
+                        "total_score": assess.total_score,
+                        "reasons": assess.reasons,
+                    })
+                    .to_string(),
+                );
+                if extra_delay_secs > 0 {
+                    tokio::time::sleep(Duration::from_secs(extra_delay_secs)).await;
+                }
+            }
+            PeerAiDisposition::Normal => {
+                let read_ms = compute_reading_delay_ms(
+                    &cfg.humanize,
+                    &ev.text,
+                    !ev.image_paths.is_empty(),
+                    jitter_seed,
+                );
+                if read_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(read_ms)).await;
+                }
+            }
+        }
+        Some(assess)
+    } else {
+        None
+    };
     let base_ai_tag = if ev.target.ai_tag.is_empty() {
         cfg.default_ai_tag.clone()
     } else {
@@ -1500,6 +1652,7 @@ async fn run_live_skill_reply(
         extra_prompt,
     );
     mem_snap.voice_capability = voice_cap_ctx.clone();
+    mem_snap.peer_ai_prompt_hint = peer_ai_assessment.as_ref().and_then(|a| a.prompt_hint());
     if zone == TrustZoneKind::OwnerZone {
         mem_snap.global_overview = Some(
             build_owner_global_overview(state, driver, &ev.target.name).await,
@@ -1781,6 +1934,51 @@ async fn run_live_skill_reply(
         expert_tracker.lock().expect("expert lock").mark_completed(&cd_key);
     } else if is_expert_followup_check {
         expert_tracker.lock().expect("expert lock").clear(&cd_key);
+    }
+
+    // Feed LLM semantic peer-AI score back into tracker (zero extra API calls)
+    if zone == TrustZoneKind::UntrustedZone {
+        peer_ai_tracker.lock().expect("peer_ai lock").record_llm_likelihood(
+            &cd_key,
+            plan.peer_ai_likelihood,
+            &plan.peer_ai_reason,
+            Instant::now(),
+        );
+        if let Some(pct) = plan.peer_ai_likelihood {
+            if pct >= 60 {
+                state.memory.add_trace_event(
+                    &ev.channel_id,
+                    tid,
+                    "info",
+                    "peer_ai_guard",
+                    &ev.target.name,
+                    &format!(
+                        "模型语义评估对端疑似 AI 概率 {}%{}",
+                        pct,
+                        if plan.peer_ai_reason.is_empty() {
+                            String::new()
+                        } else {
+                            format!("（{}）", plan.peer_ai_reason)
+                        }
+                    ),
+                    &serde_json::json!({
+                        "llm_likelihood": pct,
+                        "llm_reason": plan.peer_ai_reason,
+                    })
+                    .to_string(),
+                );
+            }
+        }
+        // On graceful wrap-up turn, keep a single concise farewell bubble with no meme
+        if matches!(
+            peer_ai_assessment.as_ref().map(|a| &a.disposition),
+            Some(PeerAiDisposition::GracefulWrapUp { .. })
+        ) {
+            plan.meme_text.clear();
+            if plan.bubbles.len() > 1 {
+                plan.bubbles.truncate(1);
+            }
+        }
     }
 
     // 4b. 1-hop Self-Escalation: if a lightweight Helium/Flash reply explicitly marks
@@ -2526,6 +2724,19 @@ async fn run_live_skill_reply(
         }
 
         let tried_voice = voice_wav_path.is_some();
+        if zone == TrustZoneKind::UntrustedZone && !tried_voice {
+            if let Some(first_bubble) = final_segments.first() {
+                let typing_wait_ms = compute_typing_supplement_ms(
+                    &cfg.humanize,
+                    first_bubble,
+                    plan.latency_ms,
+                    jitter_seed ^ 0x5A5A,
+                );
+                if typing_wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(typing_wait_ms)).await;
+                }
+            }
+        }
         let intent = ActionIntent::SendReply {
             thread_id: ev.target.name.clone(),
             thread_title: ev.target.name.clone(),
@@ -2584,6 +2795,38 @@ async fn run_live_skill_reply(
                     &owner_bubbles,
                     count_unprompted,
                 );
+                if zone == TrustZoneKind::UntrustedZone {
+                    let disp = peer_ai_assessment
+                        .as_ref()
+                        .map(|a| a.disposition.clone())
+                        .unwrap_or(PeerAiDisposition::Normal);
+                    peer_ai_tracker.lock().expect("peer_ai lock").record_outbound(
+                        &cd_key,
+                        &disp,
+                        &cfg.humanize,
+                        Instant::now(),
+                    );
+                    if matches!(disp, PeerAiDisposition::GracefulWrapUp { .. }) {
+                        state.memory.add_trace_event(
+                            &ev.channel_id,
+                            tid,
+                            "warn",
+                            "peer_ai_guard",
+                            &ev.target.name,
+                            &format!(
+                                "已向疑似 AI 会话「{}」发出自然收尾语并进入 {} 分钟静默冷却（主理人发 /ai-guard reset {} 可提前解除）",
+                                ev.target.name,
+                                cfg.humanize.peer_ai_cooldown_minutes,
+                                ev.target.name
+                            ),
+                            &serde_json::json!({
+                                "disposition": "cooldown_entered",
+                                "cooldown_minutes": cfg.humanize.peer_ai_cooldown_minutes,
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
                 state.memory.add_trace_event(
                     &ev.channel_id,
                     tid,

@@ -497,6 +497,8 @@ pub struct AgentConfig {
     pub voice: VoiceConfig,
     #[serde(default)]
     pub mcp: McpConfig,
+    #[serde(default)]
+    pub humanize: crate::humanize::HumanizeConfig,
     #[serde(default = "default_targets")]
     pub targets: Vec<MonitorTarget>,
 }
@@ -524,6 +526,7 @@ impl Default for AgentConfig {
             llm: LlmConfig::default(),
             voice: VoiceConfig::default(),
             mcp: McpConfig::default(),
+            humanize: crate::humanize::HumanizeConfig::default(),
             targets: default_targets(),
         }
     }

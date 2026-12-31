@@ -233,15 +233,15 @@ pub fn detect_unread_badges(img: &DynamicImage, geom: &UiGeometryConfig) -> Vec<
     let max_rows = ((h - list_top) / row_h).min(10) as usize;
     for row in 0..max_rows {
         let y0 = list_top + (row as u32) * row_h;
-        let y1 = (y0 + 30).min(h);
+        let y1 = (y0 + 26).min(h);
         let mut red_px = 0u32;
         let mut badge_max_x = 0u32;
         for y in (y0 + 2..y1).step_by(2) {
             for x in (badge_x_start..badge_x_end).step_by(2) {
                 let p = rgb.get_pixel(x, y);
                 let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
-                // WeChat unread red badge (#FA5151): bright red, low green & blue
-                if r >= 200 && g <= 90 && b <= 90 && (r - g) >= 120 && (r - b) >= 120 {
+                // WeChat unread red badge (#FA5151): bright saturated red, low green & blue
+                if r >= 218 && g <= 95 && b <= 95 && (r - g) >= 132 && (r - b) >= 132 {
                     red_px += 1;
                     if x > badge_max_x {
                         badge_max_x = x;
@@ -249,8 +249,22 @@ pub fn detect_unread_badges(img: &DynamicImage, geom: &UiGeometryConfig) -> Vec<
                 }
             }
         }
-        // Real unread badge is a compact dot/pill (4..=140 sampled pixels); skip huge red graphics
-        if (4..=140).contains(&red_px) {
+        // Reject red-background avatar photos (e.g. bright red object/chair filling right half of avatar):
+        // genuine WeChat unread dots/pills sit strictly at top-right (y0+2..y0+24), never bleeding continuously
+        // into the lower-right avatar interior (y0+28..y0+48).
+        let mut lower_avatar_red_px = 0u32;
+        let lower_y1 = (y0 + 48).min(h);
+        for y in (y0 + 28..lower_y1).step_by(2) {
+            for x in (badge_x_start..badge_x_end.min(list_left + 54)).step_by(2) {
+                let p = rgb.get_pixel(x, y);
+                let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+                if r >= 180 && g <= 95 && b <= 95 && (r - g) >= 95 && (r - b) >= 95 {
+                    lower_avatar_red_px += 1;
+                }
+            }
+        }
+        // Real unread badge is a compact dot/pill (4..=140 sampled pixels) without a huge red avatar photo below it
+        if (4..=140).contains(&red_px) && lower_avatar_red_px < 18 {
             // Physically clear the measured red badge right edge (+3px) so numeric pills ("1", "9", "99")
             // never bleed red pixels into the title OCR crop (title text starts cleanly at list_left + 58..60).
             let title_x = (badge_max_x + 3)
@@ -1630,5 +1644,29 @@ mod tests {
         // Distinct row 2 dark avatar must have large distance
         let sig_other = extract_sidebar_avatar_signature(&clean_img, &geom, 2).unwrap();
         assert!(avatar_signature_distance(&sig_clean, &sig_other) > 30.0);
+    }
+
+    #[test]
+    fn red_background_avatar_photo_does_not_trigger_false_unread_badge() {
+        let mut rgb = RgbImage::from_pixel(938, 860, Rgb([30, 30, 30]));
+        let mut geom = UiGeometryConfig::default();
+        geom.nav_rail_width_px = 61;
+        geom.sidebar_right_px = 259;
+        geom.session_row_height_px = 65;
+        // Row 0: red background inside the avatar photo extending continuously down y=90..130, x=95..114
+        for y in 90..130 {
+            for x in 95..114 {
+                rgb.put_pixel(x, y, Rgb([235, 55, 55]));
+            }
+        }
+        // Row 1: genuine compact top-right unread badge (y=152..166, x=101..115) with neutral gray avatar below
+        for y in 152..=166 {
+            for x in 101..=115 {
+                rgb.put_pixel(x, y, Rgb([250, 81, 81]));
+            }
+        }
+        let badges = detect_unread_badges(&DynamicImage::ImageRgb8(rgb), &geom);
+        assert_eq!(badges.len(), 1);
+        assert_eq!(badges[0].row_index, 1);
     }
 }

@@ -95,6 +95,8 @@ pub struct MemorySnapshot {
     pub extra_prompt: String,
     /// Live runtime voice capability state (injected into dynamic user_prompt so system_prompt stays KV-cache-stable).
     pub voice_capability: VoiceCapabilityContext,
+    /// Optional peer-AI caution or graceful wrap-up directive (UntrustedZone only, dynamic per turn).
+    pub peer_ai_prompt_hint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -231,6 +233,12 @@ impl ContextCompiler {
                  2) 如果只是毫无上下文的单字水词（如「嗯」「哦」「1」「好」）、对方明显在私下对账/聊不适合第三方插嘴的私事、或者刚说了半句明显还没说完且不宜现在打断，你可以返回 `{\"bubbles\":[],\"skip\":true,\"skip_reason\":\"简短原因\"}` 优雅潜水不插话，切忌像话痨机器人一样每句必回。\n",
             );
         }
+        if zone == TrustZoneKind::UntrustedZone && !is_expert_skill {
+            system_prompt.push_str(
+                "\n# 对端 AI 识别辅助字段（UntrustedZone）\n\
+                 请在返回的 JSON 中额外附带 `\"peer_ai_likelihood\":0`（0~100 整数：判断对方最新消息有多大概率来自另一只 AI 机器人/自动回复，普通人类填 0~20，明显角色扮演机器人或自动客服填 70~100）与简短 `\"peer_ai_reason\":\"\"`（若低于 40 可留空）。\n",
+            );
+        }
         if !mem.extra_prompt.trim().is_empty() {
             system_prompt.push_str("\n# 补充指令\n");
             system_prompt.push_str(mem.extra_prompt.trim());
@@ -350,6 +358,12 @@ impl ContextCompiler {
             user_prompt.push_str(&format!("\n[时间与上下文对应提示]\n{gap_notice}\n"));
         }
 
+        if let Some(ref hint) = mem.peer_ai_prompt_hint {
+            if !hint.trim().is_empty() {
+                user_prompt.push_str(&format!("\n{}\n", hint.trim()));
+            }
+        }
+
         user_prompt.push_str(&format!("\n[待实时回复的最新消息]\n消息接收时间：{now_label}\n"));
         user_prompt.push_str(&incoming.render_quarantined());
 
@@ -380,6 +394,7 @@ mod tests {
             global_overview: Some("左侧会话：内部核心群 · 讨论季度计划".into()),
             extra_prompt: String::new(),
             voice_capability: VoiceCapabilityContext::default(),
+            peer_ai_prompt_hint: None,
         };
         let compiled = compiler.compile(
             TrustZoneKind::UntrustedZone,

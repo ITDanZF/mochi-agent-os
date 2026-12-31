@@ -227,6 +227,7 @@ impl BrainMemoryStore {
             global_overview: None,
             extra_prompt,
             voice_capability: Default::default(),
+            peer_ai_prompt_hint: None,
         }
     }
 

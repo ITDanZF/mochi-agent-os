@@ -1,6 +1,7 @@
 pub mod channel;
 pub mod config;
 pub mod context;
+pub mod humanize;
 pub mod ingest;
 pub mod persona;
 pub mod routing;
@@ -16,6 +17,10 @@ pub use config::{
 };
 pub use context::{
     CompiledPrompt, ContextCompiler, MemorySnapshot, OffloadResult, VoiceCapabilityContext,
+};
+pub use humanize::{
+    compute_bubble_gap_ms, compute_reading_delay_ms, compute_typing_supplement_ms, HumanizeConfig,
+    PeerAiAssessment, PeerAiDisposition, PeerAiTracker,
 };
 pub use persona::{PersonaEngine, QualityGateReport};
 pub use routing::{

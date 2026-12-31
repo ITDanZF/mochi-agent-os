@@ -141,6 +141,10 @@ pub struct ReplyPlan {
     pub skip_reason: String,
     #[serde(default)]
     pub reply_dialect: String,
+    #[serde(default)]
+    pub peer_ai_likelihood: Option<u8>,
+    #[serde(default)]
+    pub peer_ai_reason: String,
     pub tier: String,
     pub effort: String,
     pub engine: String,
@@ -275,6 +279,10 @@ struct RawLlmJson {
     #[serde(default)]
     reply_dialect: String,
     #[serde(default)]
+    peer_ai_likelihood: Option<u8>,
+    #[serde(default)]
+    peer_ai_reason: String,
+    #[serde(default)]
     escalate: bool,
     #[serde(default)]
     escalate_expert: bool,
@@ -302,6 +310,8 @@ pub fn parse_llm_reply_json(
                 skip: false,
                 skip_reason: String::new(),
                 reply_dialect: String::new(),
+                peer_ai_likelihood: parsed.peer_ai_likelihood.map(|v| v.min(100)),
+                peer_ai_reason: parsed.peer_ai_reason.trim().chars().take(48).collect(),
                 tier: tier.as_str().into(),
                 effort: tier.effort_str().into(),
                 engine,
@@ -329,6 +339,8 @@ pub fn parse_llm_reply_json(
                     parsed.skip_reason.trim().to_string()
                 },
                 reply_dialect: String::new(),
+                peer_ai_likelihood: parsed.peer_ai_likelihood.map(|v| v.min(100)),
+                peer_ai_reason: parsed.peer_ai_reason.trim().chars().take(48).collect(),
                 tier: tier.as_str().into(),
                 effort: tier.effort_str().into(),
                 engine,
@@ -441,6 +453,8 @@ pub fn parse_llm_reply_json(
                 skip: false,
                 skip_reason: String::new(),
                 reply_dialect: parsed.reply_dialect.trim().chars().take(12).collect(),
+                peer_ai_likelihood: parsed.peer_ai_likelihood.map(|v| v.min(100)),
+                peer_ai_reason: parsed.peer_ai_reason.trim().chars().take(48).collect(),
                 tier: tier.as_str().into(),
                 effort: tier.effort_str().into(),
                 engine,
@@ -479,6 +493,8 @@ pub fn parse_llm_reply_json(
         skip: false,
         skip_reason: String::new(),
         reply_dialect: String::new(),
+        peer_ai_likelihood: None,
+        peer_ai_reason: String::new(),
         tier: tier.as_str().into(),
         effort: tier.effort_str().into(),
         engine,

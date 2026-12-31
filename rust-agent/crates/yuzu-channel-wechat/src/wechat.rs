@@ -276,10 +276,11 @@ impl DriverRuntimeInner {
         }
 
         let eff_geom = calibrate_geometry_from_frame(&img, &self.geom);
+        let active_sidebar_row = detect_active_sidebar_row(&img, &eff_geom);
         let badges: Vec<UnreadBadge> = detect_unread_badges(&img, &eff_geom);
         // STRICT WHITELIST PRE-CHECK BEFORE CLICKING:
-        // Only record unread badge click coordinates whose row title OCR matches an enabled whitelist entry!
-        // Never blindly click service accounts, red-logo avatars, or non-whitelisted chats.
+        // Only record unread badge click coordinates whose row title OCR matches an enabled whitelist entry
+        // AND skip the already-active green row (prevents red-avatar false clicks / row-shift misclicks!).
         let mut whitelisted_unread_coords: Vec<(i32, i32)> = Vec::new();
         if !badges.is_empty() {
             let wl_snapshot: Vec<String> = self
@@ -295,6 +296,9 @@ impl DriverRuntimeInner {
                 .expect("learned_avatars lock")
                 .clone();
             for b in &badges {
+                if active_sidebar_row == Some(b.row_index) {
+                    continue;
+                }
                 let (cx, cy, cw, ch) = b.title_crop;
                 let row_img = img.crop_imm(cx, cy, cw, ch);
                 let row_title = self
@@ -1462,11 +1466,19 @@ impl DriverRuntimeInner {
                 }
             }
         }
+        let default_humanize = yuzu_core::HumanizeConfig::default();
         for (idx, bubble) in bubbles.iter().enumerate() {
             paste_text_and_send(win, rect, bubble).await?;
             sent_count += 1;
             if idx + 1 < bubbles.len() {
-                tokio::time::sleep(Duration::from_millis(650)).await;
+                let next_bubble = &bubbles[idx + 1];
+                let seed = (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos() as u64)
+                    ^ (idx as u64);
+                let gap_ms = yuzu_core::compute_bubble_gap_ms(&default_humanize, next_bubble, seed);
+                tokio::time::sleep(Duration::from_millis(gap_ms)).await;
             }
         }
         for att in attachments {
