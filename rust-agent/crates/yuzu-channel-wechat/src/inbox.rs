@@ -1002,6 +1002,121 @@ pub fn detect_voice_bubbles_in_msg_pane(msg_img: &DynamicImage) -> Vec<DetectedV
     out
 }
 
+/// Fast (<0.2ms) pixel detector for Linux WeChat 4.1 centered timestamp dividers
+/// (e.g. `14:26`, `昨天 23:31`, `星期一 23:31`, `12月28日 23:31`) inside the UNMASKED `msg_img`.
+pub fn detect_timestamp_bands_in_msg_pane(msg_img: &DynamicImage) -> Vec<(u32, u32, u32, u32)> {
+    let rgb = msg_img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w < 180 || h < 60 {
+        return Vec::new();
+    }
+    let canvas = estimate_canvas_rgb(&rgb);
+    let canvas_luma = rgb_luma(canvas[0], canvas[1], canvas[2]);
+
+    let left_end = (w * 20 / 100).max(24);
+    let right_start = (w * 80 / 100).min(w.saturating_sub(24));
+    let center_start = (w * 24 / 100).max(left_end);
+    let center_end = (w * 76 / 100).min(right_start);
+    if center_end <= center_start + 24 {
+        return Vec::new();
+    }
+
+    let is_fg = |x: u32, y: u32| -> bool {
+        let p = rgb.get_pixel(x, y);
+        let luma = rgb_luma(p[0], p[1], p[2]);
+        let chroma = rgb_chroma(p[0], p[1], p[2]);
+        chroma > 14 || (luma - canvas_luma).abs() >= 10
+    };
+
+    let mut row_spans: Vec<Option<(u32, u32)>> = vec![None; h as usize];
+    for y in 2..h.saturating_sub(2) {
+        let mut margin_fg = 0u32;
+        for x in (4..left_end).step_by(3) {
+            if is_fg(x, y) {
+                margin_fg += 1;
+                if margin_fg > 1 {
+                    break;
+                }
+            }
+        }
+        if margin_fg > 1 {
+            continue;
+        }
+        for x in (right_start..w.saturating_sub(4)).step_by(3) {
+            if is_fg(x, y) {
+                margin_fg += 1;
+                if margin_fg > 1 {
+                    break;
+                }
+            }
+        }
+        if margin_fg > 1 {
+            continue;
+        }
+
+        let mut min_x = u32::MAX;
+        let mut max_x = 0u32;
+        let mut center_fg = 0u32;
+        let mut colorful = 0u32;
+        for x in center_start..center_end {
+            let p = rgb.get_pixel(x, y);
+            let luma = rgb_luma(p[0], p[1], p[2]);
+            let chroma = rgb_chroma(p[0], p[1], p[2]);
+            if (luma - canvas_luma).abs() >= 10 {
+                if chroma > 24 {
+                    colorful += 1;
+                } else {
+                    center_fg += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        if center_fg >= 4 && colorful <= 2 && max_x > min_x {
+            row_spans[y as usize] = Some((min_x, max_x));
+        }
+    }
+
+    let mut bands = Vec::new();
+    let mut y = 0usize;
+    while y < row_spans.len() {
+        let Some((mut bx0, mut bx1)) = row_spans[y] else {
+            y += 1;
+            continue;
+        };
+        let by0 = y;
+        let mut by1 = y;
+        let mut gap = 0usize;
+        y += 1;
+        while y < row_spans.len() {
+            if let Some((lx, rx)) = row_spans[y] {
+                bx0 = bx0.min(lx);
+                bx1 = bx1.max(rx);
+                by1 = y;
+                gap = 0;
+            } else {
+                gap += 1;
+                if gap > 2 {
+                    break;
+                }
+            }
+            y += 1;
+        }
+        let bh = (by1 - by0 + 1) as u32;
+        let bw = bx1.saturating_sub(bx0) + 1;
+        if (7..=28).contains(&bh) && bw >= 18 && bw <= (w * 56 / 100) {
+            let pad_x = 12u32;
+            let pad_y = 6u32;
+            let cx = bx0.saturating_sub(pad_x);
+            let cy = (by0 as u32).saturating_sub(pad_y);
+            let cw = (bw + pad_x * 2).min(w.saturating_sub(cx));
+            let ch = (bh + pad_y * 2).min(h.saturating_sub(cy));
+            bands.push((cx, cy, cw, ch));
+        }
+    }
+    bands
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1261,5 +1376,29 @@ mod tests {
         assert_eq!(stats.text_bubbles[0].side, "right");
         assert_eq!(stats.text_bubbles[1].side, "left");
         assert!(stats.text_bubbles[1].rect.1 >= 588 && stats.text_bubbles[1].rect.1 <= 592);
+    }
+
+    #[test]
+    fn detects_centered_timestamp_bands_and_ignores_side_bubbles() {
+        let mut rgb = RgbImage::from_pixel(320, 400, Rgb([30, 30, 31]));
+        for y in 60..96 {
+            for x in 10..130 {
+                rgb.put_pixel(x, y, Rgb([44, 44, 45]));
+            }
+        }
+        for y in 150..162 {
+            for x in (125..195).step_by(3) {
+                rgb.put_pixel(x, y, Rgb([130, 130, 130]));
+            }
+        }
+        for y in 280..292 {
+            for x in (142..178).step_by(3) {
+                rgb.put_pixel(x, y, Rgb([130, 130, 130]));
+            }
+        }
+        let bands = detect_timestamp_bands_in_msg_pane(&DynamicImage::ImageRgb8(rgb));
+        assert_eq!(bands.len(), 2);
+        assert!(bands[0].1 <= 150 && bands[0].1 + bands[0].3 >= 162);
+        assert!(bands[1].1 <= 280 && bands[1].1 + bands[1].3 >= 292);
     }
 }

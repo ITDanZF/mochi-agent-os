@@ -329,7 +329,6 @@ impl BrainMemoryStore {
         limit: usize,
     ) -> Result<(Vec<String>, Vec<String>)> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let today = Local::now().format("%Y-%m-%d").to_string();
         let mut stmt = conn.prepare(
             "SELECT direction, sender, content, created_at, media_paths_json FROM messages WHERE channel_id = ?1 AND target = ?2 ORDER BY id DESC LIMIT ?3",
         )?;
@@ -349,10 +348,8 @@ impl BrainMemoryStore {
         let mut lines = Vec::with_capacity(raw_rows.len());
         let mut media_paths: Vec<String> = Vec::new();
         for (dir, sender, content, created_at, media_json) in raw_rows.into_iter().rev() {
-            let ts_short = if let Some(rest) = created_at.strip_prefix(&today) {
-                rest.trim().to_string()
-            } else if created_at.len() >= 19 {
-                created_at[5..19].to_string()
+            let ts_full = if created_at.len() >= 16 {
+                created_at[..16].to_string()
             } else {
                 created_at.clone()
             };
@@ -367,10 +364,10 @@ impl BrainMemoryStore {
                 }
             }
             if valid_media.is_empty() {
-                lines.push(format!("[{ts_short} {dir}:{sender}] {content}"));
+                lines.push(format!("[{ts_full} {dir}:{sender}] {content}"));
             } else {
                 lines.push(format!(
-                    "[{ts_short} {dir}:{sender}] {content} [附带图片: {}]",
+                    "[{ts_full} {dir}:{sender}] {content} [附带图片: {}]",
                     valid_media.join(", ")
                 ));
             }

@@ -8,9 +8,59 @@
 use crate::routing::RouteTier;
 use crate::trust::{TrustZoneKind, UntrustedData};
 use anyhow::Result;
-use chrono::Local;
+use chrono::{Datelike, Local, NaiveDateTime, Weekday};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+fn format_now_with_weekday() -> (String, NaiveDateTime) {
+    let now = Local::now();
+    let wd = match now.weekday() {
+        Weekday::Mon => "星期一",
+        Weekday::Tue => "星期二",
+        Weekday::Wed => "星期三",
+        Weekday::Thu => "星期四",
+        Weekday::Fri => "星期五",
+        Weekday::Sat => "星期六",
+        Weekday::Sun => "星期日",
+    };
+    (format!("{}（{wd}）", now.format("%Y-%m-%d %H:%M")), now.naive_local())
+}
+
+pub fn build_time_gap_notice(recent_turns: &[String], now_naive: NaiveDateTime) -> Option<String> {
+    let last_line = recent_turns.last()?.trim();
+    let inner = last_line.strip_prefix('[')?;
+    let ts_prefix: String = inner.chars().take(16).collect();
+    let prev = NaiveDateTime::parse_from_str(&ts_prefix, "%Y-%m-%d %H:%M").ok()?;
+    let diff = now_naive.signed_duration_since(prev);
+    let mins = diff.num_minutes();
+    if mins < 30 && prev.date() == now_naive.date() {
+        return None;
+    }
+    let gap_str = if mins >= 24 * 60 {
+        let days = mins / (24 * 60);
+        let rem_h = (mins % (24 * 60)) / 60;
+        if rem_h > 0 {
+            format!("约 {days} 天 {rem_h} 小时")
+        } else {
+            format!("约 {days} 天")
+        }
+    } else if mins >= 60 {
+        let hrs = mins / 60;
+        let rem_m = mins % 60;
+        if rem_m > 0 {
+            format!("约 {hrs} 小时 {rem_m} 分钟")
+        } else {
+            format!("约 {hrs} 小时")
+        }
+    } else if prev.date() != now_naive.date() {
+        format!("已跨天（约 {} 分钟前）", mins.max(1))
+    } else {
+        format!("约 {mins} 分钟")
+    };
+    Some(format!(
+        "距离上一条历史记录（{ts_prefix}）已过去{gap_str}；请严格注意消息与时间的对应关系，不要把之前日期的旧消息误当成刚才连续发出的。"
+    ))
+}
 
 pub const DEFAULT_OFFLOAD_CHARS: usize = 1500;
 pub const DEFAULT_COMPACTION_TURNS: usize = 24;
@@ -203,8 +253,11 @@ impl ContextCompiler {
         } else {
             "未启用（当前仅文字回复）".to_string()
         };
+        let (now_label, now_naive) = format_now_with_weekday();
         user_prompt.push_str(&format!(
-            "当前通道：{} ｜ 会话：{}（{}）｜ 信任域：{:?} ｜ 难度等级：{}（effort={}）｜ 视觉能力：{} ｜ 语音能力：{} ｜ AI 标签：{}\n",
+            "当前系统时间：{}\n\
+             当前通道：{} ｜ 会话：{}（{}）｜ 信任域：{:?} ｜ 难度等级：{}（effort={}）｜ 视觉能力：{} ｜ 语音能力：{} ｜ AI 标签：{}\n",
+            now_label,
             channel_id,
             target_name,
             if chat_type == "group" { "群聊" } else { "单聊" },
@@ -293,7 +346,11 @@ impl ContextCompiler {
             );
         }
 
-        user_prompt.push_str("\n[待实时回复的最新消息]\n");
+        if let Some(gap_notice) = build_time_gap_notice(recent_turns, now_naive) {
+            user_prompt.push_str(&format!("\n[时间与上下文对应提示]\n{gap_notice}\n"));
+        }
+
+        user_prompt.push_str(&format!("\n[待实时回复的最新消息]\n消息接收时间：{now_label}\n"));
         user_prompt.push_str(&incoming.render_quarantined());
 
         CompiledPrompt {
@@ -346,6 +403,19 @@ mod tests {
         assert!(compiled.system_prompt.contains("必须实时生成短句"));
         assert!(compiled.user_prompt.contains("测试群日常技术交流"));
         assert!(compiled.user_prompt.contains("<untrusted_data"));
+        assert!(compiled.user_prompt.contains("当前系统时间："));
+    }
+
+    #[test]
+    fn computes_cross_day_time_gap_notice_accurately() {
+        let now = NaiveDateTime::parse_from_str("2026-12-31 14:26", "%Y-%m-%d %H:%M").unwrap();
+        let turns = vec!["[2026-12-28 21:48 out:Assistant] 明天才星期二呢".to_string()];
+        let notice = build_time_gap_notice(&turns, now).expect("should emit gap notice");
+        assert!(notice.contains("2026-12-28 21:48"));
+        assert!(notice.contains("2 天 16 小时"));
+
+        let recent = vec!["[2026-12-31 14:21 in:PeerA] 在吗".to_string()];
+        assert!(build_time_gap_notice(&recent, now).is_none());
     }
 
     #[test]

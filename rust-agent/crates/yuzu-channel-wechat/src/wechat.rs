@@ -8,9 +8,9 @@
 use crate::actor::{UiActorHandle, UiJob};
 use crate::inbox::{
     calibrate_geometry_from_frame, clean_sidebar_row_title, crop_active_sidebar_preview,
-    detect_unread_badges, detect_voice_bubbles_in_msg_pane, dhash_hamming, enumerate_sidebar_rows,
-    header_matches_target, mask_non_text_bubbles, preview_looks_like_self_reply,
-    sidebar_row_matches_target, FrameDiffer, UnreadBadge,
+    detect_timestamp_bands_in_msg_pane, detect_unread_badges, detect_voice_bubbles_in_msg_pane,
+    dhash_hamming, enumerate_sidebar_rows, header_matches_target, mask_non_text_bubbles,
+    preview_looks_like_self_reply, sidebar_row_matches_target, FrameDiffer, UnreadBadge,
 };
 use crate::ocr::{OcrEngine, OcrLine, TesseractOcrEngine};
 use crate::x11::{
@@ -79,6 +79,8 @@ pub struct ChatMessage {
     pub link_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_time_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -444,6 +446,7 @@ impl DriverRuntimeInner {
                 is_voice_transcript: false,
                 link_url: None,
                 link_title: None,
+                sent_time_label: None,
             });
         }
 
@@ -514,6 +517,7 @@ impl DriverRuntimeInner {
                         is_voice_transcript: false,
                         link_url: None,
                         link_title: None,
+                sent_time_label: None,
                     });
                 } else if media.side == "left" {
                     let (mx, my, mw, mh) = media.rect;
@@ -552,6 +556,7 @@ impl DriverRuntimeInner {
                             is_voice_transcript: false,
                             link_url: None,
                             link_title: None,
+                sent_time_label: None,
                         });
                         continue;
                     }
@@ -620,6 +625,7 @@ impl DriverRuntimeInner {
                                             is_voice_transcript: false,
                                             link_url: Some(url),
                                             link_title: Some(card_title),
+                                sent_time_label: None,
                                         });
                                         continue;
                                     }
@@ -697,6 +703,7 @@ impl DriverRuntimeInner {
                         is_voice_transcript: false,
                         link_url: None,
                         link_title: None,
+                sent_time_label: None,
                     });
                 }
             }
@@ -775,6 +782,7 @@ impl DriverRuntimeInner {
                                 is_voice_transcript: false,
                                 link_url: Some(url),
                                 link_title: Some(card_title),
+                                sent_time_label: None,
                             });
                             messages.sort_by(|a, b| {
                                 a.top
@@ -809,6 +817,7 @@ impl DriverRuntimeInner {
                     is_voice_transcript: false,
                     link_url: None,
                     link_title: None,
+                sent_time_label: None,
                 });
             }
         }
@@ -962,6 +971,7 @@ impl DriverRuntimeInner {
                                 is_voice_transcript: true,
                                 link_url: None,
                                 link_title: None,
+                sent_time_label: None,
                             });
                             messages.sort_by(|a, b| a.top.partial_cmp(&b.top).unwrap_or(std::cmp::Ordering::Equal));
                         }
@@ -1086,6 +1096,7 @@ impl DriverRuntimeInner {
                                     is_voice_transcript: true,
                                     link_url: None,
                                     link_title: None,
+                sent_time_label: None,
                                 });
                                 messages.sort_by(|a, b| a.top.partial_cmp(&b.top).unwrap_or(std::cmp::Ordering::Equal));
                             }
@@ -1181,6 +1192,7 @@ impl DriverRuntimeInner {
                             is_voice_transcript: false,
                             link_url: None,
                             link_title: None,
+                sent_time_label: None,
                         });
                         rescued_any = true;
                     }
@@ -1188,6 +1200,35 @@ impl DriverRuntimeInner {
             }
             if rescued_any {
                 messages.sort_by(|a, b| a.top.partial_cmp(&b.top).unwrap_or(std::cmp::Ordering::Equal));
+            }
+
+            // Stage 2c: Centered WeChat Timestamp Extraction & Message-to-Time Binding
+            let has_trailing_left = messages
+                .iter()
+                .any(|m| m.side == "left" && m.top > last_right_top_rescue && !m.text.trim().is_empty());
+            if has_trailing_left {
+                let ts_bands = detect_timestamp_bands_in_msg_pane(&msg_img);
+                let mut ts_anchors: Vec<(f32, String)> = Vec::new();
+                for (tx, ty, tw, th) in ts_bands {
+                    if (ty + th) as f32 + 24.0 < last_right_top_rescue {
+                        continue;
+                    }
+                    let crop = msg_img.crop_imm(tx, ty, tw, th);
+                    if let Ok(lines) = self.ocr.recognize(&crop).await {
+                        let raw = lines
+                            .iter()
+                            .map(|l| l.text.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if let Some(parsed) = parse_wechat_timestamp_label(&raw) {
+                            ts_anchors.push((ty as f32 + (th as f32) * 0.5, parsed));
+                        }
+                    }
+                }
+                if !ts_anchors.is_empty() {
+                    bind_timestamps_to_messages(&mut messages, &ts_anchors);
+                }
             }
         }
 
@@ -1241,6 +1282,7 @@ impl DriverRuntimeInner {
                             is_voice_transcript: false,
                             link_url: None,
                             link_title: None,
+                sent_time_label: None,
                         });
                     }
                     Err(e) => {
@@ -1262,6 +1304,7 @@ impl DriverRuntimeInner {
                             is_voice_transcript: false,
                             link_url: None,
                             link_title: None,
+                sent_time_label: None,
                         });
                     }
                 }
@@ -1752,10 +1795,18 @@ impl WeChatDriver {
                 );
                 baselines.insert(canonical_target.clone(), (turn_anchor.clone(), counts));
                 media_seen.insert(canonical_target.clone(), dhashes);
+                let latest_ts = pending_items
+                    .iter()
+                    .rev()
+                    .find_map(|m| m.sent_time_label.clone());
                 let mut blocks = Vec::new();
                 for item in pending_items {
                     push_chat_message_block(&mut blocks, &item);
                 }
+                let occurred_at = match latest_ts {
+                    Some(ts) => format!("{} (微信时间: {ts})", DriverRuntimeInner::now_str()),
+                    None => DriverRuntimeInner::now_str(),
+                };
                 return vec![CanonicalEvent {
                     event_id: format!("wx-{}", Local::now().timestamp_millis()),
                     channel_id: "wechat".into(),
@@ -1768,7 +1819,7 @@ impl WeChatDriver {
                     is_self: false,
                     blocks,
                     turn_anchor,
-                    occurred_at: DriverRuntimeInner::now_str(),
+                    occurred_at,
                 }];
             }
 
@@ -1845,11 +1896,29 @@ impl WeChatDriver {
             return Vec::new();
         }
 
-        let is_self_batch = new_items.iter().all(|m| m.side == "right");
+        let owned_new: Vec<ChatMessage> = new_items.into_iter().cloned().collect();
+        let scoped_items = if is_self_chat {
+            owned_new
+        } else {
+            isolate_latest_time_block(owned_new, false)
+        };
+        if scoped_items.is_empty() {
+            return Vec::new();
+        }
+
+        let is_self_batch = scoped_items.iter().all(|m| m.side == "right");
+        let latest_ts = scoped_items
+            .iter()
+            .rev()
+            .find_map(|m| m.sent_time_label.clone());
         let mut blocks = Vec::new();
-        for m in new_items {
+        for m in &scoped_items {
             push_chat_message_block(&mut blocks, m);
         }
+        let occurred_at = match latest_ts {
+            Some(ts) => format!("{} (微信时间: {ts})", DriverRuntimeInner::now_str()),
+            None => DriverRuntimeInner::now_str(),
+        };
 
         vec![CanonicalEvent {
             event_id: format!("wx-{}", Local::now().timestamp_millis()),
@@ -1863,7 +1932,7 @@ impl WeChatDriver {
             is_self: is_self_batch && is_self_chat,
             blocks,
             turn_anchor,
-            occurred_at: DriverRuntimeInner::now_str(),
+            occurred_at,
         }]
     }
 
@@ -2090,12 +2159,99 @@ fn collect_trailing_unreplied_left(
             out.push(m.clone());
         }
     }
-    // Cap to the final 4 items so an unread badge never floods the model with old scrollback
-    if out.len() > 4 {
-        out.split_off(out.len() - 4)
+    let isolated = isolate_latest_time_block(out, require_prior_reply);
+    if isolated.len() > 4 {
+        isolated[isolated.len() - 4..].to_vec()
     } else {
-        out
+        isolated
     }
+}
+
+pub(crate) fn parse_wechat_timestamp_label(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().replace('：', ":").replace("  ", " ");
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || cleaned.chars().count() > 24 {
+        return None;
+    }
+    let has_clock = cleaned.as_bytes().windows(5).any(|w| {
+        w[0].is_ascii_digit()
+            && w[1].is_ascii_digit()
+            && w[2] == b':'
+            && w[3].is_ascii_digit()
+            && w[4].is_ascii_digit()
+    }) || cleaned.as_bytes().windows(4).any(|w| {
+        w[0].is_ascii_digit() && w[1] == b':' && w[2].is_ascii_digit() && w[3].is_ascii_digit()
+    });
+    let has_date_word = ["昨天", "前天", "星期", "周", "月", "日", "年", "上午", "下午", "晚上", "凌晨"]
+        .iter()
+        .any(|k| cleaned.contains(k));
+    if has_clock || (has_date_word && cleaned.chars().any(|c| c.is_ascii_digit())) {
+        Some(cleaned.to_string())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_historical_timestamp_label(label: &str) -> bool {
+    const PAST_DAY_MARKERS: &[&str] = &[
+        "昨天", "前天", "星期", "周一", "周二", "周三", "周四", "周五", "周六", "周日", "周天",
+        "月", "年", "/",
+    ];
+    PAST_DAY_MARKERS.iter().any(|m| label.contains(m))
+}
+
+pub(crate) fn bind_timestamps_to_messages(messages: &mut [ChatMessage], anchors: &[(f32, String)]) {
+    if anchors.is_empty() {
+        return;
+    }
+    let mut sorted = anchors.to_vec();
+    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    for m in messages.iter_mut() {
+        if m.side == "center" {
+            continue;
+        }
+        let mut bound: Option<String> = None;
+        for (ay, label) in &sorted {
+            if *ay < m.top {
+                bound = Some(label.clone());
+            } else {
+                break;
+            }
+        }
+        if bound.is_some() {
+            m.sent_time_label = bound;
+        }
+    }
+}
+
+pub(crate) fn isolate_latest_time_block(
+    items: Vec<ChatMessage>,
+    skip_historical_only: bool,
+) -> Vec<ChatMessage> {
+    let Some(last) = items.last() else {
+        return items;
+    };
+    let latest_label = last.sent_time_label.clone();
+    if skip_historical_only {
+        if let Some(ref lbl) = latest_label {
+            if is_historical_timestamp_label(lbl) {
+                return Vec::new();
+            }
+        }
+    }
+    let Some(latest_lbl) = latest_label else {
+        return items;
+    };
+    let mut keep_rev = Vec::with_capacity(items.len());
+    for item in items.into_iter().rev() {
+        match item.sent_time_label.as_deref() {
+            Some(lbl) if lbl == latest_lbl.as_str() => keep_rev.push(item),
+            Some(_) => break,
+            None => break,
+        }
+    }
+    keep_rev.reverse();
+    keep_rev
 }
 
 /// Detects 1-2 character OCR jitter (e.g. dropping a single character when a bubble scrolls)
@@ -2450,6 +2606,7 @@ mod tests {
             is_voice_transcript: false,
             link_url: None,
             link_title: None,
+                sent_time_label: None,
         }
     }
 
@@ -2631,5 +2788,33 @@ mod tests {
             .map(|m| m.text)
             .collect();
         assert_eq!(rec_untouched, vec!["三天前的消息"]);
+    }
+
+    #[test]
+    fn binds_timestamps_and_isolates_latest_time_block_across_days() {
+        assert_eq!(parse_wechat_timestamp_label("星期一 23:31").as_deref(), Some("星期一 23:31"));
+        assert_eq!(parse_wechat_timestamp_label("14:26").as_deref(), Some("14:26"));
+        assert!(parse_wechat_timestamp_label("你好呀").is_none());
+        assert!(is_historical_timestamp_label("星期一 23:31"));
+        assert!(!is_historical_timestamp_label("14:26"));
+
+        let mut right_reply = msg("right", "[己方语音:y10]");
+        right_reply.top = 120.0;
+        let mut old_hi = msg("left", "你好呀");
+        old_hi.top = 240.0;
+        let mut new_hi = msg("left", "你好呀");
+        new_hi.top = 360.0;
+        let mut msgs = vec![right_reply, old_hi, new_hi];
+
+        bind_timestamps_to_messages(
+            &mut msgs,
+            &[(200.0, "星期一 23:31".into()), (320.0, "14:26".into())],
+        );
+        let isolated = collect_trailing_unreplied_left(&msgs, false);
+        assert_eq!(isolated.len(), 1);
+        assert_eq!(isolated[0].sent_time_label.as_deref(), Some("14:26"));
+
+        let only_old = vec![msgs[0].clone(), msgs[1].clone()];
+        assert!(collect_trailing_unreplied_left(&only_old, true).is_empty());
     }
 }

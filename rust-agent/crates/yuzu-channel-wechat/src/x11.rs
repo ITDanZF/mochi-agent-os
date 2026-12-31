@@ -64,8 +64,13 @@ pub fn find_wechat_window() -> Result<Option<(u32, WindowRect)>> {
                 || class.contains("weixin")
                 || name.contains("WeChat")
                 || name.contains("微信");
-            let is_helper = class.contains("wechatappex") || class.contains("selkies");
-            if is_wechat && !is_helper {
+            let is_helper = class.contains("wechatappex")
+                || class.contains("selkies")
+                || class.contains("imageview")
+                || name.contains("图片查看")
+                || name.contains("ImageViewer")
+                || name.contains("图片和视频");
+            if is_wechat && !is_helper && geom.width >= 300 && geom.height >= 240 {
                 let (abs_x, abs_y) = conn
                     .translate_coordinates(win, root, 0, 0)
                     .ok()
@@ -98,31 +103,45 @@ pub fn find_wechat_window() -> Result<Option<(u32, WindowRect)>> {
 
 #[cfg(target_os = "linux")]
 pub fn capture_window_bg(win: u32, rect: WindowRect) -> Result<DynamicImage> {
-    use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
 
-    let (conn, _) = x11rb::connect(None)?;
-    let reply = conn
-        .get_image(
-            ImageFormat::Z_PIXMAP,
-            win,
-            0,
-            0,
-            rect.width as u16,
-            rect.height as u16,
-            u32::MAX,
-        )?
-        .reply()?;
+    let capture_once = |target_win: u32, target_rect: WindowRect| -> Result<DynamicImage> {
+        let (conn, _) = x11rb::connect(None)?;
+        let reply = conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                target_win,
+                0,
+                0,
+                target_rect.width as u16,
+                target_rect.height as u16,
+                u32::MAX,
+            )?
+            .reply()?;
 
-    let mut rgba = RgbaImage::new(rect.width, rect.height);
-    let data = &reply.data;
-    for (i, pixel) in rgba.pixels_mut().enumerate() {
-        let off = i * 4;
-        if off + 3 < data.len() {
-            *pixel = image::Rgba([data[off + 2], data[off + 1], data[off], 255]);
+        let mut rgba = RgbaImage::new(target_rect.width, target_rect.height);
+        let data = &reply.data;
+        for (i, pixel) in rgba.pixels_mut().enumerate() {
+            let off = i * 4;
+            if off + 3 < data.len() {
+                *pixel = image::Rgba([data[off + 2], data[off + 1], data[off], 255]);
+            }
+        }
+        Ok(DynamicImage::ImageRgba8(rgba))
+    };
+
+    match capture_once(win, rect) {
+        Ok(img) => Ok(img),
+        Err(first_err) => {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            if let Ok(Some((fresh_win, fresh_rect))) = find_wechat_window() {
+                if let Ok(img) = capture_once(fresh_win, fresh_rect) {
+                    return Ok(img);
+                }
+            }
+            Err(first_err)
         }
     }
-    Ok(DynamicImage::ImageRgba8(rgba))
 }
 
 #[cfg(not(target_os = "linux"))]
