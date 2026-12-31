@@ -28,6 +28,18 @@ impl OcrLine {
 #[async_trait]
 pub trait OcrEngine: Send + Sync {
     async fn recognize(&self, img: &DynamicImage) -> Result<Vec<OcrLine>>;
+
+    /// Dedicated single-line sidebar row title OCR (3x upscale + `-l chi_sim --psm 7` by default
+    /// in `TesseractOcrEngine`), avoiding `+eng` ASCII hijacking of short CJK chat names.
+    async fn recognize_sidebar_title(&self, img: &DynamicImage) -> Result<String> {
+        let lines = self.recognize(img).await?;
+        Ok(lines
+            .iter()
+            .map(|l| l.text.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "))
+    }
 }
 
 pub const OCR_PAD_PX: u32 = 16;
@@ -38,6 +50,12 @@ pub const OCR_SCALE: u32 = 2;
 /// - If dark-mode (mean luminance < 115), inverts to clean black-on-white with contrast stretch.
 /// - Adds a white border (`OCR_PAD_PX * OCR_SCALE`).
 pub fn preprocess_for_tesseract(img: &DynamicImage) -> DynamicImage {
+    preprocess_for_tesseract_scaled(img, OCR_SCALE)
+}
+
+/// Configurable-scale version of `preprocess_for_tesseract` (e.g. `scale = 3` for tiny single-line sidebar titles).
+pub fn preprocess_for_tesseract_scaled(img: &DynamicImage, scale: u32) -> DynamicImage {
+    let scale = scale.max(1);
     let gray = img.to_luma8();
     let (w, h) = gray.dimensions();
     if w == 0 || h == 0 {
@@ -68,10 +86,10 @@ pub fn preprocess_for_tesseract(img: &DynamicImage) -> DynamicImage {
     let is_wechat_green = sample_px > 0 && (green_bg_px * 100 / sample_px) >= 40;
     let is_dark = mean < 115.0 || is_wechat_green;
 
-    let sw = w * OCR_SCALE;
-    let sh = h * OCR_SCALE;
+    let sw = w * scale;
+    let sh = h * scale;
     let upscaled = imageops::resize(&gray, sw, sh, imageops::FilterType::CatmullRom);
-    let pad = OCR_PAD_PX * OCR_SCALE;
+    let pad = OCR_PAD_PX * scale;
     let mut out = GrayImage::from_pixel(sw + pad * 2, sh + pad * 2, Luma([255]));
     for (x, y, p) in upscaled.enumerate_pixels() {
         let v = if is_wechat_green {
@@ -149,6 +167,40 @@ impl OcrEngine for TesseractOcrEngine {
             l.bottom = ((l.bottom - pad) * inv_scale).max(l.top);
         }
         Ok(lines)
+    }
+
+    async fn recognize_sidebar_title(&self, img: &DynamicImage) -> Result<String> {
+        let prepared = preprocess_for_tesseract_scaled(img, 3);
+        let mut png_bytes = Vec::new();
+        prepared.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
+
+        // Use pure `chi_sim` with `--psm 7` (single text line): natively reads both CJK and
+        // Latin/ASCII (e.g. "Mochi 用户", "AI助手") without `+eng` hijacking short CJK names
+        // into unrelated English tokens.
+        let mut child = Command::new("tesseract")
+            .env("OMP_THREAD_LIMIT", "1")
+            .args(["stdin", "stdout", "-l", "chi_sim", "--psm", "7"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("failed spawning native tesseract binary for sidebar title")?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&png_bytes).await;
+        }
+        let out = tokio::time::timeout(std::time::Duration::from_secs(4), child.wait_with_output())
+            .await
+            .context("tesseract sidebar title OCR timeout")??;
+
+        let text = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        Ok(text)
     }
 }
 

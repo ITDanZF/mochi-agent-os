@@ -223,20 +223,19 @@ pub fn detect_unread_badges(img: &DynamicImage, geom: &UiGeometryConfig) -> Vec<
     }
 
     let rgb = img.to_rgb8();
-    // Strictly target the top-right corner of the 44x44 avatar where WeChat draws the #FA5151 badge (x=101..115)
+    // Strictly target the top-right corner of the 44x44 avatar where WeChat draws the #FA5151 badge.
+    // Scan up to list_left + 62 so wider numeric badges ("9", "99", "99+") have their exact right edge measured.
     let badge_x_start = list_left + 34;
-    let badge_x_end = (list_left + 54).min(list_right);
-    // Title text starts cleanly right of the badge edge (x=117..) and excludes trailing HH:MM timestamp
-    let title_x = (list_left + 53).min(list_right.saturating_sub(1));
-    let title_w = list_right.saturating_sub(title_x + 42).max(40);
+    let badge_x_end = (list_left + 62).min(list_right);
     let click_x = ((list_left + list_right) / 2) as i32;
 
     let mut badges = Vec::new();
     let max_rows = ((h - list_top) / row_h).min(10) as usize;
     for row in 0..max_rows {
         let y0 = list_top + (row as u32) * row_h;
-        let y1 = (y0 + 28).min(h);
+        let y1 = (y0 + 30).min(h);
         let mut red_px = 0u32;
+        let mut badge_max_x = 0u32;
         for y in (y0 + 2..y1).step_by(2) {
             for x in (badge_x_start..badge_x_end).step_by(2) {
                 let p = rgb.get_pixel(x, y);
@@ -244,13 +243,22 @@ pub fn detect_unread_badges(img: &DynamicImage, geom: &UiGeometryConfig) -> Vec<
                 // WeChat unread red badge (#FA5151): bright red, low green & blue
                 if r >= 200 && g <= 90 && b <= 90 && (r - g) >= 120 && (r - b) >= 120 {
                     red_px += 1;
+                    if x > badge_max_x {
+                        badge_max_x = x;
+                    }
                 }
             }
         }
-        // Real unread badge is a compact dot/pill (4..=90 sampled pixels); skip huge red graphics
-        if (4..=90).contains(&red_px) {
+        // Real unread badge is a compact dot/pill (4..=140 sampled pixels); skip huge red graphics
+        if (4..=140).contains(&red_px) {
+            // Physically clear the measured red badge right edge (+3px) so numeric pills ("1", "9", "99")
+            // never bleed red pixels into the title OCR crop (title text starts cleanly at list_left + 58..60).
+            let title_x = (badge_max_x + 3)
+                .max(list_left + 57)
+                .min(list_right.saturating_sub(1));
+            let title_w = list_right.saturating_sub(title_x + 42).max(40);
             let title_y = (y0 + 10).min(h.saturating_sub(1));
-            let title_h = 30u32.min(h.saturating_sub(title_y)).max(12);
+            let title_h = 28u32.min(h.saturating_sub(title_y)).max(12);
             badges.push(UnreadBadge {
                 row_index: row,
                 click_x,
@@ -284,7 +292,7 @@ pub fn enumerate_sidebar_rows(img: &DynamicImage, geom: &UiGeometryConfig) -> Ve
     if list_right <= list_left + 100 || h <= list_top + row_h {
         return Vec::new();
     }
-    let text_x = (list_left + 54).min(list_right.saturating_sub(1));
+    let text_x = (list_left + 57).min(list_right.saturating_sub(1));
     let title_w = list_right.saturating_sub(text_x + 44).max(40);
     let preview_w = list_right.saturating_sub(text_x + 28).max(40);
     let click_x = ((list_left + list_right) / 2) as i32;
@@ -369,22 +377,147 @@ pub fn header_matches_target(header_title: &str, target: &str) -> bool {
     !h.is_empty() && !t.is_empty() && h == t
 }
 
+fn is_sidebar_edge_noise(c: char) -> bool {
+    !c.is_alphanumeric() && !('\u{4E00}'..='\u{9FFF}').contains(&c)
+}
+
+fn char_levenshtein(a: &str, b: &str) -> usize {
+    let av: Vec<char> = a.chars().collect();
+    let bv: Vec<char> = b.chars().collect();
+    let m = av.len();
+    let n = bv.len();
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(av[i - 1] != bv[j - 1]);
+            curr[j] = (prev[j] + 1)
+                .min(curr[j - 1] + 1)
+                .min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}
+
 /// Checks whether an OCR'd sidebar row title belongs to a whitelisted target.
-/// Sidebar rows may truncate long names with `...` or include trailing timestamps like `17:25`.
+/// Sidebar rows may truncate long names with `...`, include trailing timestamps like `17:25`,
+/// or contain stray leading/trailing punctuation artifacts from OCR.
 pub fn sidebar_row_matches_target(row_ocr: &str, target: &str) -> bool {
-    let r = normalize_chat_title(row_ocr);
-    let t = normalize_chat_title(target);
-    if r.is_empty() || t.is_empty() {
+    let r = normalize_chat_title(row_ocr).to_lowercase();
+    let t = normalize_chat_title(target).to_lowercase();
+    let t_clean = t.trim_matches(is_sidebar_edge_noise);
+    if r.is_empty() || t_clean.is_empty() {
         return false;
     }
-    // Strip stray badge edge artifacts and trailing HH:MM time if OCR merged it into the row title
-    let r_trimmed = r.trim_matches(|c: char| matches!(c, ')' | '(' | ']' | '[' | '|' | '·' | '.'));
+    // Strip stray badge edge artifacts, trailing HH:MM time, and ellipsis
+    let r_trimmed = r.trim_matches(is_sidebar_edge_noise);
     let r_no_time = r_trimmed.trim_end_matches(|c: char| c.is_ascii_digit() || c == ':');
-    let clean = r_no_time.trim_end_matches("...").trim_end_matches('…');
+    let clean = r_no_time
+        .trim_end_matches("...")
+        .trim_end_matches('…')
+        .trim_matches(is_sidebar_edge_noise);
     if clean.is_empty() {
         return false;
     }
-    clean == t || (clean.chars().count() >= 3 && t.starts_with(clean))
+    if clean == t_clean {
+        return true;
+    }
+    let clean_len = clean.chars().count();
+    let target_len = t_clean.chars().count();
+    if clean_len >= 3 && t_clean.starts_with(clean) {
+        return true;
+    }
+    // Controlled 1-char OCR typo tolerance ONLY for longer names (>= 4 chars, length diff <= 1).
+    // Short names (<= 3 chars, e.g. "张三" vs "张四" / "张三丰") remain strictly exact.
+    if target_len >= 4
+        && clean_len >= 4
+        && target_len.abs_diff(clean_len) <= 1
+        && char_levenshtein(clean, t_clean) <= 1
+    {
+        return true;
+    }
+    false
+}
+
+/// 4x4x3 RGB signature of a sidebar row's badge-free avatar sub-region (bottom-left 28x28).
+pub const AVATAR_SIG_LEN: usize = 48;
+
+/// Extracts a 48-byte RGB signature from the bottom-left 28x28 region of a sidebar row's avatar,
+/// physically isolated from the top-right unread red badge corner (`y0+2..y0+28`, `x>=list_left+34`).
+pub fn extract_sidebar_avatar_signature(
+    img: &DynamicImage,
+    geom: &UiGeometryConfig,
+    row_index: usize,
+) -> Option<[u8; AVATAR_SIG_LEN]> {
+    let (w, h) = img.dimensions();
+    let list_left = geom.nav_rail_width_px.min(w.saturating_sub(1));
+    let list_top = 81u32;
+    let row_h = geom.session_row_height_px.clamp(64, 66);
+    let y0 = list_top + (row_index as u32) * row_h;
+    // Avatar occupies roughly x = list_left + 12..56, y = y0 + 10..54.
+    // Bottom-left 28x28 (x = list_left + 12..40, y = y0 + 24..52) never touches the top-right badge.
+    let ax = list_left + 12;
+    let ay = y0 + 24;
+    let aw = 28u32;
+    let ah = 28u32;
+    if ax + aw > w || ay + ah > h {
+        return None;
+    }
+    let crop = img.crop_imm(ax, ay, aw, ah).to_rgb8();
+    let small = image::imageops::resize(&crop, 4, 4, image::imageops::FilterType::Triangle);
+    let mut sig = [0u8; AVATAR_SIG_LEN];
+    sig.copy_from_slice(small.as_raw());
+    Some(sig)
+}
+
+/// Mean absolute per-channel RGB distance (`0.0..=255.0`) between two avatar signatures.
+pub fn avatar_signature_distance(a: &[u8; AVATAR_SIG_LEN], b: &[u8; AVATAR_SIG_LEN]) -> f32 {
+    let sum: u32 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| x.abs_diff(y) as u32)
+        .sum();
+    sum as f32 / (AVATAR_SIG_LEN as f32)
+}
+
+/// Detects the row index (`0..10`) of the currently highlighted WeChat active green sidebar row.
+pub fn detect_active_sidebar_row(img: &DynamicImage, geom: &UiGeometryConfig) -> Option<usize> {
+    let (w, h) = img.dimensions();
+    let list_left = geom.nav_rail_width_px.min(w.saturating_sub(1));
+    let list_right = geom.sidebar_right_px.min((w as f32 * 0.46) as u32).min(w);
+    let list_top = 81u32;
+    let row_h = geom.session_row_height_px.clamp(64, 66);
+    if list_right <= list_left + 90 || h <= list_top + row_h {
+        return None;
+    }
+    let rgb = img.to_rgb8();
+    let x_start = list_right.saturating_sub(42).max(list_left + 60);
+    let x_end = list_right.saturating_sub(6);
+    let max_rows = ((h - list_top) / row_h).min(10) as usize;
+    let mut best: Option<(usize, u32)> = None;
+    for row in 0..max_rows {
+        let y0 = list_top + (row as u32) * row_h;
+        let mut green_px = 0u32;
+        let mut total_px = 0u32;
+        for y in (y0 + 12..(y0 + row_h - 12).min(h)).step_by(4) {
+            for x in (x_start..x_end).step_by(4) {
+                let p = rgb.get_pixel(x, y);
+                let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+                total_px += 1;
+                if g >= 135 && (g - r) >= 55 && (g - b) >= 20 {
+                    green_px += 1;
+                }
+            }
+        }
+        if total_px > 0 && green_px * 100 >= total_px * 45 {
+            if best.map_or(true, |(_, bh)| green_px > bh) {
+                best = Some((row, green_px));
+            }
+        }
+    }
+    best.map(|(row, _)| row)
 }
 
 /// A detected non-text media object (sticker, animated meme, or photo) masked before OCR.
@@ -1417,5 +1550,85 @@ mod tests {
         assert_eq!(bands.len(), 2);
         assert!(bands[0].1 <= 150 && bands[0].1 + bands[0].3 >= 162);
         assert!(bands[1].1 <= 280 && bands[1].1 + bands[1].3 >= 292);
+    }
+
+    #[test]
+    fn numeric_unread_badge_title_crop_clears_badge_right_edge() {
+        let mut rgb = RgbImage::from_pixel(938, 860, Rgb([30, 30, 30]));
+        let mut geom = UiGeometryConfig::default();
+        geom.nav_rail_width_px = 61;
+        geom.sidebar_right_px = 259;
+        geom.session_row_height_px = 65;
+        // Draw numeric red badge "9" on row 1 (y=152..166, x=101..115)
+        for y in 152..=166 {
+            for x in 101..=115 {
+                rgb.put_pixel(x, y, Rgb([250, 81, 81]));
+            }
+        }
+        let badges = detect_unread_badges(&DynamicImage::ImageRgb8(rgb), &geom);
+        assert_eq!(badges.len(), 1);
+        assert_eq!(badges[0].row_index, 1);
+        // title_x must clear x=115 by at least +2px (>= 117) so red arc never bleeds into OCR
+        assert!(
+            badges[0].title_crop.0 >= 118,
+            "expected title_x >= 118 to clear numeric badge ending at 115, got {}",
+            badges[0].title_crop.0
+        );
+    }
+
+    #[test]
+    fn sidebar_row_matcher_handles_edge_quotes_case_and_bounded_long_name_typos() {
+        // Real production bug: leading apostrophe from badge edge + missing space
+        assert!(sidebar_row_matches_target("'Mochi用户", "Mochi 用户"));
+        assert!(sidebar_row_matches_target("‘mochi用户’", "Mochi 用户"));
+        assert!(sidebar_row_matches_target("Mochi 用户 15:31", "Mochi 用户"));
+        // 1-char OCR typo on >= 4-char name allowed
+        assert!(sidebar_row_matches_target("项目开发群廷", "项目开发群体"));
+        assert!(sidebar_row_matches_target("文件传输助于", "文件传输助手"));
+        // Short names (<= 3 chars) stay strictly exact (NEVER cross-match strangers!)
+        assert!(sidebar_row_matches_target("小美", "小美"));
+        assert!(!sidebar_row_matches_target("张四", "张三"));
+        assert!(!sidebar_row_matches_target("张三丰", "张三"));
+        assert!(!sidebar_row_matches_target("公众号", "小美"));
+    }
+
+    #[test]
+    fn sidebar_avatar_signature_is_invariant_to_top_right_red_badge_and_detects_active_row() {
+        let mut geom = UiGeometryConfig::default();
+        geom.nav_rail_width_px = 61;
+        geom.sidebar_right_px = 259;
+        geom.session_row_height_px = 65;
+
+        let mut clean = RgbImage::from_pixel(938, 860, Rgb([30, 30, 30]));
+        // Draw distinctive colorful avatar on row 1 (x=73..117, y=156..200)
+        for y in 156..200 {
+            for x in 73..117 {
+                clean.put_pixel(x, y, Rgb([210, 140, 60]));
+            }
+        }
+        // Highlight row 1 as active green on the right side of the sidebar
+        for y in 146..211 {
+            for x in 120..258 {
+                clean.put_pixel(x, y, Rgb([7, 193, 96]));
+            }
+        }
+        let clean_img = DynamicImage::ImageRgb8(clean.clone());
+        assert_eq!(detect_active_sidebar_row(&clean_img, &geom), Some(1));
+        let sig_clean = extract_sidebar_avatar_signature(&clean_img, &geom, 1).unwrap();
+
+        // Now draw a big red numeric badge in the top-right corner of row 1's avatar
+        let mut badged = clean.clone();
+        for y in 150..168 {
+            for x in 101..118 {
+                badged.put_pixel(x, y, Rgb([250, 81, 81]));
+            }
+        }
+        let badged_img = DynamicImage::ImageRgb8(badged);
+        let sig_badged = extract_sidebar_avatar_signature(&badged_img, &geom, 1).unwrap();
+        assert_eq!(avatar_signature_distance(&sig_clean, &sig_badged), 0.0);
+
+        // Distinct row 2 dark avatar must have large distance
+        let sig_other = extract_sidebar_avatar_signature(&clean_img, &geom, 2).unwrap();
+        assert!(avatar_signature_distance(&sig_clean, &sig_other) > 30.0);
     }
 }

@@ -7,10 +7,12 @@
 
 use crate::actor::{UiActorHandle, UiJob};
 use crate::inbox::{
-    calibrate_geometry_from_frame, clean_sidebar_row_title, crop_active_sidebar_preview,
-    detect_timestamp_bands_in_msg_pane, detect_unread_badges, detect_voice_bubbles_in_msg_pane,
-    dhash_hamming, enumerate_sidebar_rows, header_matches_target, mask_non_text_bubbles,
+    avatar_signature_distance, calibrate_geometry_from_frame, clean_sidebar_row_title,
+    crop_active_sidebar_preview, detect_active_sidebar_row, detect_timestamp_bands_in_msg_pane,
+    detect_unread_badges, detect_voice_bubbles_in_msg_pane, dhash_hamming, enumerate_sidebar_rows,
+    extract_sidebar_avatar_signature, header_matches_target, mask_non_text_bubbles,
     preview_looks_like_self_reply, sidebar_row_matches_target, FrameDiffer, UnreadBadge,
+    AVATAR_SIG_LEN,
 };
 use crate::ocr::{OcrEngine, OcrLine, TesseractOcrEngine};
 use crate::x11::{
@@ -101,6 +103,7 @@ struct DriverRuntimeInner {
     owner_channels: RwLock<HashSet<String>>,
     visible_sidebar: RwLock<Vec<(VisibleThreadSummary, i32, i32)>>,
     last_sidebar_previews: Mutex<HashMap<String, String>>,
+    learned_avatars: Mutex<HashMap<String, [u8; AVATAR_SIG_LEN]>>,
     known_wechat_files: Mutex<HashSet<PathBuf>>,
     clicked_undownloaded_cards: Mutex<HashSet<String>>,
     transcribed_voice_keys: Mutex<HashSet<String>>,
@@ -286,17 +289,57 @@ impl DriverRuntimeInner {
                 .iter()
                 .cloned()
                 .collect();
+            let avatar_snapshot: HashMap<String, [u8; AVATAR_SIG_LEN]> = self
+                .learned_avatars
+                .lock()
+                .expect("learned_avatars lock")
+                .clone();
             for b in &badges {
                 let (cx, cy, cw, ch) = b.title_crop;
                 let row_img = img.crop_imm(cx, cy, cw, ch);
-                let row_lines = self.ocr.recognize(&row_img).await.unwrap_or_default();
-                let row_title: String = row_lines
+                let row_title = self
+                    .ocr
+                    .recognize_sidebar_title(&row_img)
+                    .await
+                    .unwrap_or_default();
+                let title_matched = wl_snapshot
                     .iter()
-                    .map(|l| l.text.trim())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let matched = wl_snapshot.iter().any(|w| sidebar_row_matches_target(&row_title, w));
-                info!(row = b.row_index, row_title = %row_title, matched = matched, "inspected sidebar unread badge");
+                    .any(|w| sidebar_row_matches_target(&row_title, w));
+                let mut avatar_match_target: Option<(String, f32)> = None;
+                if !title_matched && !avatar_snapshot.is_empty() {
+                    if let Some(row_sig) =
+                        extract_sidebar_avatar_signature(&img, &eff_geom, b.row_index)
+                    {
+                        for w in &wl_snapshot {
+                            if let Some(known_sig) = avatar_snapshot.get(w) {
+                                let dist = avatar_signature_distance(&row_sig, known_sig);
+                                if dist <= 8.0
+                                    && avatar_match_target
+                                        .as_ref()
+                                        .map_or(true, |(_, best_d)| dist < *best_d)
+                                {
+                                    avatar_match_target = Some((w.clone(), dist));
+                                }
+                            }
+                        }
+                    }
+                }
+                let matched = title_matched || avatar_match_target.is_some();
+                let match_via = if title_matched {
+                    "title"
+                } else if avatar_match_target.is_some() {
+                    "avatar"
+                } else {
+                    "none"
+                };
+                info!(
+                    row = b.row_index,
+                    row_title = %row_title,
+                    matched = matched,
+                    match_via = match_via,
+                    avatar_target = ?avatar_match_target,
+                    "inspected sidebar unread badge"
+                );
                 if matched {
                     whitelisted_unread_coords.push((b.click_x, b.click_y));
                 }
@@ -319,6 +362,27 @@ impl DriverRuntimeInner {
         }
 
         let title = Self::extract_header_title(&header_lines, hw);
+
+        // Learn badge-free sidebar avatar signature whenever the big right-pane header confirms
+        // we are inside a whitelisted chat (zero-OCR secondary identification for future unreads).
+        if let Some(active_canon) = self.match_whitelist_canonical(&title) {
+            if let Some(active_row) = detect_active_sidebar_row(&img, &eff_geom) {
+                if let Some(sig) = extract_sidebar_avatar_signature(&img, &eff_geom, active_row) {
+                    let mut map = self.learned_avatars.lock().expect("learned_avatars lock");
+                    let is_new = map
+                        .get(&active_canon)
+                        .map_or(true, |old| avatar_signature_distance(old, &sig) > 3.0);
+                    map.insert(active_canon.clone(), sig);
+                    if is_new {
+                        info!(
+                            target = %active_canon,
+                            row = active_row,
+                            "learned badge-free sidebar avatar fingerprint for whitelisted chat"
+                        );
+                    }
+                }
+            }
+        }
 
         // Refresh calibrated per-row 3rd-person global sidebar snapshot + Preview-Diff Auto-Switch
         // (catches whitelisted chats whose preview changed even WITHOUT a red dot, e.g. phone-read sync!)
@@ -1630,6 +1694,7 @@ impl WeChatDriver {
             owner_channels: RwLock::new(owners),
             visible_sidebar: RwLock::new(Vec::new()),
             last_sidebar_previews: Mutex::new(HashMap::new()),
+            learned_avatars: Mutex::new(HashMap::new()),
             known_wechat_files: Mutex::new(known_files),
             clicked_undownloaded_cards: Mutex::new(HashSet::new()),
             transcribed_voice_keys: Mutex::new(HashSet::new()),
